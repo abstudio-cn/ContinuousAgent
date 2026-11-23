@@ -1,0 +1,11 @@
+# 依赖与构建产物
+node_modules/
+dist/
+
+# 运行期数据与测试残留
+.testdata/
+.testws/
+.smokews/
+.test-settings.json
+*.log
+.shot-ui.png

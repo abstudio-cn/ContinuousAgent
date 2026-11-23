@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { NOTES_MAX_CHARS, NOTES_TEMPLATE, RECORD_TEMPLATE } from '../shared/prompt.js';
+import { NOTES_MAX_CHARS, NOTES_TEMPLATE, RECORD_MAX_CHARS, RECORD_TEMPLATE } from '../shared/prompt.js';
 import { ensureDir, isInsideWorkspace } from './paths.js';
 /** 「## 任务计划」里的一条勾选项：`- [ ] P1 …` / `- [x] P1 …`。 */
 const PLAN_ITEM_RE = /^\s*[-*]\s+\[([ xX])\]\s*\S/;
@@ -49,13 +49,27 @@ export function planNudge(markdown) {
     }
     return null;
 }
+/** 上限文案：>0 给数字，0 给「不限」。 */
+export function formatCharLimit(maxChars) {
+    return maxChars > 0 ? String(maxChars) : '不限';
+}
 /** 单个会话的工作记录文件。每次更新整文件覆盖，不保留历史。 */
 export class WorkRecordService {
     filePath;
     workspacePath;
-    constructor(filePath, workspacePath) {
+    maxChars;
+    constructor(filePath, workspacePath, 
+    /** 字数上限（字符）；0 表示不限 */
+    maxChars = RECORD_MAX_CHARS) {
         this.filePath = filePath;
         this.workspacePath = workspacePath;
+        this.maxChars = maxChars;
+    }
+    get limit() {
+        return this.maxChars;
+    }
+    get currentLength() {
+        return this.read().length;
     }
     get recordPath() {
         return this.filePath;
@@ -89,6 +103,10 @@ export class WorkRecordService {
             throw new Error('工作记录路径不在工作空间内。');
         ensureDir(path.dirname(full));
         const text = markdown.replace(/\r\n/g, '\n').replace(/\s+$/, '') + '\n';
+        if (this.maxChars > 0 && text.length > this.maxChars) {
+            throw new Error('工作记录长度 ' + text.length + ' 字符，超过上限 ' + this.maxChars +
+                '（设置里的「工作记录字数上限」）。请先把旧内容压缩成当前状态快照、删掉已过期内容，再整份写入；上限设为 0 表示不限。');
+        }
         fs.writeFileSync(full, text, 'utf8');
     }
     /**
@@ -118,9 +136,16 @@ export class WorkRecordService {
 export class WorkNotesService {
     filePath;
     workspacePath;
-    constructor(filePath, workspacePath) {
+    maxChars;
+    constructor(filePath, workspacePath, 
+    /** 字数上限（字符）；0 表示不限 */
+    maxChars = NOTES_MAX_CHARS) {
         this.filePath = filePath;
         this.workspacePath = workspacePath;
+        this.maxChars = maxChars;
+    }
+    get limit() {
+        return this.maxChars;
     }
     get notesPath() {
         return this.filePath;
@@ -153,9 +178,9 @@ export class WorkNotesService {
         if (!markdown.trim())
             throw new Error('工作笔记内容为空，已拒绝写入。');
         const text = normalize(markdown);
-        if (text.length > NOTES_MAX_CHARS) {
-            throw new Error('工作笔记长度 ' + text.length + ' 字符，超过上限 ' + NOTES_MAX_CHARS +
-                '。请合并去重、压缩为更短的完整版本后再写入。');
+        if (this.maxChars > 0 && text.length > this.maxChars) {
+            throw new Error('工作笔记长度 ' + text.length + ' 字符，超过上限 ' + this.maxChars +
+                '（设置里的「工作笔记字数上限」）。请合并去重、压缩为更短的完整版本后再写入；上限设为 0 表示不限。');
         }
         this.write(text);
     }
@@ -165,9 +190,9 @@ export class WorkNotesService {
         const addition = normalize(markdown);
         const current = this.ensureExists().replace(/\r\n/g, '\n').replace(/\s+$/, '');
         const combined = current ? current + '\n\n' + addition.replace(/^\s+/, '') : addition;
-        if (combined.length > NOTES_MAX_CHARS) {
-            throw new Error('追加后工作笔记将达到 ' + combined.length + ' 字符，超过上限 ' + NOTES_MAX_CHARS +
-                '。请先调用 update_work_notes 整份合并去重、压缩旧内容，再追加。');
+        if (this.maxChars > 0 && combined.length > this.maxChars) {
+            throw new Error('追加后工作笔记将达到 ' + combined.length + ' 字符，超过上限 ' + this.maxChars +
+                '（设置里的「工作笔记字数上限」）。请先调用 update_work_notes 整份合并去重、压缩旧内容，再追加；上限设为 0 表示不限。');
         }
         this.write(combined);
     }
@@ -177,8 +202,9 @@ export class WorkNotesService {
             throw new Error('工作笔记路径不在工作空间内。');
         ensureDir(path.dirname(full));
         const text = normalizedText.replace(/\s+$/, '');
-        if (text.length > NOTES_MAX_CHARS)
-            throw new Error('工作笔记超过 ' + NOTES_MAX_CHARS + ' 字符上限。');
+        if (this.maxChars > 0 && text.length > this.maxChars) {
+            throw new Error('工作笔记超过 ' + this.maxChars + ' 字符上限（上限设为 0 表示不限）。');
+        }
         fs.writeFileSync(full, text, 'utf8');
     }
     /** 同上：markdown 可预先读好传入，省掉一次文件读取。 */
@@ -188,7 +214,7 @@ export class WorkNotesService {
             '<<<CONTINUOUS_AGENT_NOTES_BEGIN>>>',
             '以下是你长期积累的《工作笔记》（Markdown）。它保存跨任务复用的稳定知识：环境与路径约定、常用命令、项目结构、已确认的结论、坑与解法。',
             '笔记不是当前状态，也不是逐轮操作流水；工具实测优先于工作记录，工作记录优先于笔记。',
-            '容量：' + md.length + '/' + NOTES_MAX_CHARS + ' 字符。新知识用 append_work_notes 追加；接近上限或内容重复时，用 update_work_notes 整份合并去重。',
+            '容量：' + md.length + '/' + formatCharLimit(this.maxChars) + ' 字符。新知识用 append_work_notes 追加；接近上限或内容重复时，用 update_work_notes 整份合并去重。',
             '===== WORK_NOTES.md BEGIN =====',
             md.replace(/\s+$/, ''),
             '===== WORK_NOTES.md END =====',
@@ -198,6 +224,7 @@ export class WorkNotesService {
     }
 }
 export const notesMaxChars = NOTES_MAX_CHARS;
+export const recordMaxChars = RECORD_MAX_CHARS;
 function normalize(markdown) {
     return markdown.replace(/\r\n/g, '\n').trim();
 }

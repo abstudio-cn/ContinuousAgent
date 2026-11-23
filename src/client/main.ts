@@ -46,11 +46,13 @@ function fmtNum(n: number): string {
 }
 
 // ---------------------------------------------------------------- 价格统计
-/** 多模型里被选中的那套配置；未选中（用全局模型）或找不到时返回 null。 */
+/** 本对话选中的那套配置；未选择（用默认模型/全局字段）或找不到时返回 null。 */
 function activeModelProfile(): ModelProfile | null {
   const s = state?.settings;
-  if (!s || !s.activeModelId) return null;
-  return s.modelProfiles.find((m) => m.id === s.activeModelId) || null;
+  if (!s) return null;
+  const id = state?.model?.modelId || '';
+  if (!id) return null;
+  return s.modelProfiles.find((m) => m.id === id) || null;
 }
 
 /** 三项单价：当前模型的覆盖优先，未覆盖则回落全局（与服务端 resolveModelSettings 同口径）。 */
@@ -107,7 +109,6 @@ function renderModelSelect(): void {
   fallback.value = '';
   fallback.textContent = '默认（' + (state.settings.model || '未设置') + '）';
   sel.appendChild(fallback);
-
   for (const p of profiles) {
     const opt = document.createElement('option');
     opt.value = p.id;
@@ -115,8 +116,13 @@ function renderModelSelect(): void {
     opt.title = [p.model, p.apiBaseUrl || state.settings.apiBaseUrl].filter(Boolean).join(' @ ');
     sel.appendChild(opt);
   }
-  // 服务端会把无效 id 回落成 ''，这里直接采用它的结果，界面不保留非法选中项
-  sel.value = profiles.some((p) => p.id === state!.settings.activeModelId) ? state.settings.activeModelId : '';
+  // 服务端会把无效 id 回落成 ''，这里直接采用它的结果，界面不保留非法选中项。
+  // 取的是「本对话」的模型（state.model）：每个对话各记各的，未单独选择时回落默认模型。
+  const activeId = (state.model ? state.model.modelId : state.settings.activeModelId) || '';
+  sel.value = profiles.some((p) => p.id === activeId) ? activeId : '';
+  sel.title = state.model && !state.model.inherited
+    ? '本对话已单独选择模型，其它对话不受影响'
+    : '本对话尚未单独选择模型，跟随默认模型（' + (state.settings.model || '未设置') + '）';
 }
 
 /** 一条用量的展示文本：入（命中 X / 未命中 Y）· 出 Z tokens。 */
@@ -176,9 +182,13 @@ function toast(message: string, isError = false): void {
 }
 
 async function api<T = any>(url: string, method = 'GET', body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const token = authToken();
+  if (token) headers.Authorization = 'Bearer ' + token;
   const resp = await fetch(url, {
     method,
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await resp.text();
@@ -187,6 +197,11 @@ async function api<T = any>(url: string, method = 'GET', body?: unknown): Promis
     data = text ? JSON.parse(text) : null;
   } catch {
     data = { error: text };
+  }
+  if (resp.status === 401 && !url.startsWith('/api/auth/')) {
+    // 登录态缺失或已过期：弹登录遮罩（登录接口自身的 401 由调用方展示「密码不正确」）
+    showLoginGate(data?.error || '登录状态已失效，请重新输入访问密码');
+    throw new Error(data?.error || 'HTTP 401');
   }
   if (!resp.ok) throw new Error(data?.error || ('HTTP ' + resp.status));
   return data as T;
@@ -792,7 +807,15 @@ function renderGrants(): void {
   };
   if (list.length > 0) addGroup('可写目录', list, 'write');
   if (readable.length > 0) addGroup('只读目录', readable, 'read');
-  host.appendChild(el('div', 'grants-pop-foot', '仅本会话内有效；删除会话后失效'));
+  // 子会话：父会话已批准的目录自动生效（解析时合并），这里单独标出来源与「失效后立刻收回」的语义
+  const inheritedW = state.grantsInherited || [];
+  const inheritedR = state.readGrantsInherited || [];
+  if (inheritedW.length > 0) addGroup('可写目录（继承自父会话）', inheritedW, 'write inherited');
+  if (inheritedR.length > 0) addGroup('只读目录（继承自父会话）', inheritedR, 'read inherited');
+  const hasInherited = inheritedW.length + inheritedR.length > 0;
+  host.appendChild(el('div', 'grants-pop-foot', hasInherited
+    ? '继承来的目录随父会话授权实时生效/收回；本会话自己的授权删除会话后失效'
+    : '仅本会话内有效；删除会话后失效'));
 }
 
 let docTab: 'record' | 'notes' = 'record';
@@ -830,6 +853,11 @@ function fmtChars(n: number): string {
   return (k < 10 ? k.toFixed(1) : String(Math.round(k))) + 'k';
 }
 
+/** 上限展示：>0 用 k 缩写，0 显示「不限」。 */
+function fmtLimit(n: number): string {
+  return n > 0 ? fmtChars(n) : '不限';
+}
+
 function renderDoc(): void {
   if (!state) return;
   const md = docTab === 'record' ? state.record : state.notes;
@@ -848,15 +876,24 @@ function renderDoc(): void {
       );
       ratio = tasks.done / tasks.total;
     }
-    meta.appendChild(el('span', 'doc-meta-pill', fmtChars(state.record.length) + ' 字'));
+    const usedRatio = state.recordMax > 0 ? state.record.length / state.recordMax : 0;
+    const used = el('span', 'doc-meta-pill' + (usedRatio >= 0.9 ? ' warn' : ''),
+      fmtChars(state.record.length) + ' / ' + fmtLimit(state.recordMax) + ' 字');
+    used.title = state.recordMax > 0
+      ? '工作记录 ' + state.record.length + ' / ' + state.recordMax + ' 字符（上限由设置里的「工作记录字数上限」决定）'
+      : '工作记录 ' + state.record.length + ' 字符（上限设为 0，不限制）';
+    meta.appendChild(used);
+    if (tasks.total === 0) ratio = Math.min(1, usedRatio);
   } else {
     const label = el('span', 'doc-meta-path', '长期工作笔记');
-    label.title = '长期工作笔记 · 上限 ' + state.notesMax + ' 字符';
+    label.title = state.notesMax > 0
+      ? '长期工作笔记 · 上限 ' + state.notesMax + ' 字符'
+      : '长期工作笔记 · 不限字数';
     meta.appendChild(label);
     ratio = state.notesMax > 0 ? Math.min(1, state.notesLength / state.notesMax) : 0;
     const cls = ratio >= 0.9 ? ' warn' : ratio >= 0.7 ? ' ok' : '';
     meta.appendChild(
-      el('span', 'doc-meta-pill' + cls, fmtChars(state.notesLength) + ' / ' + fmtChars(state.notesMax)),
+      el('span', 'doc-meta-pill' + cls, fmtChars(state.notesLength) + ' / ' + fmtLimit(state.notesMax)),
     );
   }
   // 底部 2px 进度线：工作记录=清单完成度，工作笔记=容量占用
@@ -1007,7 +1044,9 @@ function handleEvent(event: ServerEvent): void {
 }
 
 function connectEvents(): void {
-  const es = new EventSource('/api/events');
+  // EventSource 不能带 header，令牌走 ?token=（服务端 requestToken() 兼容两种来源）
+  const token = authToken();
+  const es = new EventSource('/api/events' + (token ? '?token=' + encodeURIComponent(token) : ''));
   es.onmessage = (msg) => {
     try {
       handleEvent(JSON.parse(msg.data) as ServerEvent);
@@ -1039,7 +1078,23 @@ interface FieldDef {
 /** 价格统计的口径说明（原「价格统计」分区的说明文字，并入多模型后仍完整保留） */
 const PRICING_NOTE = '价格统计：单价按「每百万 tokens」填写（与主流厂商报价口径一致），金额 = tokens / 1000000 × 单价。输入 token 拆成两段分别计价：命中的部分按「缓存命中单价」、未命中的部分按「缓存未命中单价」，输出单独计价；三项都填 0 表示不计费，界面上不显示金额。缓存命中数优先采用服务商上报值（OpenAI 的 prompt_tokens_details.cached_tokens、DeepSeek 的 prompt_cache_hit_tokens）；接口未上报时按「上一条请求的输入前缀被复用」估算，属于预估值（界面显示为 ≈）。';
 
+/** 「关于」分区展示的版本号：与 package.json 的 version 保持一致（回归脚本会校验） */
+const APP_VERSION = '1.0.0';
+/** 项目主页；「关于」分区与手册链接都以它为基址 */
+const APP_HOMEPAGE = 'https://github.com/abstudio-cn/ContinuousAgent';
+
 const SECTIONS: Array<{ id: string; title: string; note?: string; fields: FieldDef[] }> = [
+  {
+    id: 'account',
+    title: '账户',
+    note: '昵称会用在 agent 对话中：每轮请求的运行时上下文都会带上它，agent 用它称呼你，并体现在工作记录与笔记里。访问密码留空 = 自动登录（本机打开界面直接进入）；设置后打开界面需先登录，密码以 scrypt 加盐哈希保存，可在下面修改或取消。',
+    fields: [
+      {
+        key: 'userName', label: '用户昵称', type: 'text',
+        hint: '写入每轮运行时上下文（agent 据此称呼你）；留空则不注入',
+      },
+    ],
+  },
   {
     id: 'appearance',
     title: '外观',
@@ -1092,6 +1147,14 @@ const SECTIONS: Array<{ id: string; title: string; note?: string; fields: FieldD
       { key: 'workspacePath', label: '工作空间目录', type: 'text', hint: '默认 Documents\\ContinuousAgentWorkspace' },
       { key: 'gameRecordFileName', label: '工作记录文件名', type: 'text' },
       { key: 'gameNotesFileName', label: '工作笔记文件名', type: 'text' },
+      {
+        key: 'recordMaxChars', label: '工作记录字数上限（字符）', type: 'number', min: 0, max: 1000000, step: 1000,
+        hint: '默认 30000；填 0 表示不限。超限时模型必须先把旧内容压缩成当前状态快照，再整份写入',
+      },
+      {
+        key: 'notesMaxChars', label: '工作笔记字数上限（字符）', type: 'number', min: 0, max: 1000000, step: 1000,
+        hint: '默认 100000；填 0 表示不限。超限时会拒绝追加与写入，需先整份合并去重、压缩重写',
+      },
       { key: 'gameSavePath', label: '存档路径提示（可选）', type: 'text', hint: '仅作为提示交给模型，不会自动写入' },
     ],
   },
@@ -1146,6 +1209,7 @@ const SECTIONS: Array<{ id: string; title: string; note?: string; fields: FieldD
       { key: 'continueDelayMs', label: '继续前等待（毫秒）', type: 'number', min: 300, max: 60000, step: 100 },
       { key: 'continuePrompt', label: '继续提示词', type: 'textarea' },
       { key: 'maxTurns', label: '最大轮数（0 表示不限）', type: 'number', min: 0, max: 100000, step: 1 },
+      { key: 'maxConcurrentRuns', label: '并发运行上限（同时运行的会话数）', type: 'number', min: 1, max: 16, step: 1, hint: '多个会话（含父子会话）可同时运行；超限时新任务会被拒绝，建议不超过 3，避免争用同一目标窗口与同一批文件' },
       { key: 'historyMaxMessages', label: '保留历史消息条数', type: 'number', min: 10, max: 400, step: 1, hint: '保留首条需求 + 最近 N 条，裁剪点落在 user 边界' },
       { key: 'clickDelayMs', label: '每个工具后的间隔（毫秒）', type: 'number', min: 0, max: 5000, step: 10 },
     ],
@@ -1156,6 +1220,7 @@ const SECTIONS: Array<{ id: string; title: string; note?: string; fields: FieldD
     fields: [
       { key: 'sendScreenshots', label: '把窗口截图发送给模型', type: 'checkbox' },
       { key: 'screenshotBurnAfterRead', label: '截图阅后即焚（读过不再发送）', type: 'checkbox' },
+      { key: 'imageKeepLast', label: '历史截图保留张数', type: 'number', min: 0, max: 8, step: 1, hint: '一次请求最多携带多少张历史截图；0 = 不携带（只发本轮新截图），越大越耗 token' },
       { key: 'maxScreenshotWidth', label: '截图最大宽度（像素）', type: 'number', min: 320, max: 2400, step: 40 },
       { key: 'ocrLanguage', label: 'OCR 语言', type: 'text', hint: '例如 zh-Hans / en-US，需要系统已安装对应语言包' },
     ],
@@ -1196,6 +1261,13 @@ const SECTIONS: Array<{ id: string; title: string; note?: string; fields: FieldD
       { key: 'pluginsEnabled', label: '启用插件（默认关闭）', type: 'checkbox', hint: '关闭时插件工具完全不出现在工具清单与提示词里' },
       { key: 'pluginTimeoutMs', label: '单次执行超时（毫秒）', type: 'number', min: 1000, max: 600000, step: 1000, hint: '超时会连同整棵子进程树一起终止' },
     ],
+  },
+  {
+    id: 'about',
+    title: '关于',
+    // 纯展示分区：没有可保存的字段，内容由 buildSettings 单独渲染
+    note: '项目信息与源码地址。这一页只是展示，不需要保存。',
+    fields: [],
   },
 ];
 
@@ -1287,6 +1359,24 @@ let modelActiveId = '';
 let modelDirty = false;
 /** 多模型分区是否渲染过（决定保存时是否收集 DOM 里的编辑） */
 let modelSectionRendered = false;
+/** 处于编辑态（展开表单）的模型 id；不在集合里且已填模型名的行折叠成简要行 */
+const modelEditingIds = new Set<string>();
+
+/** 折叠行展示用的思考强度中文标签（'' = 不覆盖，用默认值） */
+const EFFORT_LABELS: Array<[string, string]> = [
+  ['', '默认'],
+  ['auto', '自动'],
+  ['minimal', '最低'],
+  ['low', '低'],
+  ['medium', '中'],
+  ['high', '高'],
+  ['max', '最高'],
+];
+
+function effortLabel(v: string): string {
+  const hit = EFFORT_LABELS.find(([key]) => key === v);
+  return hit ? hit[1] : (v || '默认');
+}
 
 function syncModelDrafts(): void {
   const list = state?.settings.modelProfiles || [];
@@ -1303,6 +1393,8 @@ function syncModelDrafts(): void {
   }));
   modelActiveId = state?.settings.activeModelId || '';
   modelDirty = false;
+  // 重新同步（打开面板 / 保存后）一律回到折叠态：已配置的行只看简要信息
+  modelEditingIds.clear();
 }
 
 function nextModelId(): string {
@@ -1319,6 +1411,8 @@ function readModelRows(): void {
   rows.forEach((row) => {
     const id = row.dataset.id || '';
     if (!id) return;
+    // 折叠行没有输入控件，读回来会把草稿字段清空 → 必须跳过
+    if (!row.querySelector('.model-row-fields')) return;
     const get = (sel: string) => ((row.querySelector(sel) as HTMLInputElement | null)?.value ?? '');
     byId.set(id, {
       id,
@@ -1409,7 +1503,8 @@ function paintTestResults(results: ConnectionTestResult[]): void {
   for (const r of results) {
     if (!r.id) continue;
     const row = document.querySelector('.model-row[data-id="' + r.id + '"]');
-    const head = row ? row.querySelector('.model-row-head') : null;
+    // 折叠行没有 .model-row-head，退到简要信息块，测试结果照样能标出来
+    const head = row ? (row.querySelector('.model-row-head') || row.querySelector('.model-summary')) : null;
     if (!head) continue;
     const tag = el('span', 'model-row-test ' + (r.ok ? 'ok' : 'bad'),
       (r.ok ? '可用 ' : '失败 ') + r.keyTail + ' · ' + r.ms + 'ms');
@@ -1429,17 +1524,26 @@ function renderModelList(host: HTMLElement): void {
     host.appendChild(empty);
   }
   for (const d of modelDrafts) {
-    const row = el('div', 'model-row' + (d.id === modelActiveId ? ' current' : ''));
+    // 模型名为空的行（刚新增 / 没填完）始终展开，其余按 modelEditingIds 决定形态
+    const editing = modelEditingIds.has(d.id) || !d.model.trim();
+    const row = el('div', 'model-row' + (d.id === modelActiveId ? ' current' : '') +
+      (editing ? ' model-row-editing' : ' model-row-collapsed'));
     row.dataset.id = d.id;
+    if (!editing) {
+      renderModelSummary(row, d, host);
+      host.appendChild(row);
+      continue;
+    }
 
     const head = el('div', 'model-row-head');
     head.appendChild(el('span', 'model-row-id', d.id));
-    if (d.id === modelActiveId) head.appendChild(el('span', 'model-row-badge', '当前使用'));
+    if (d.id === modelActiveId) head.appendChild(el('span', 'model-row-badge', '默认模型'));
     // 行头的密钥来源提示已按要求隐藏；同样的信息由下方密钥输入框的 placeholder 承担
 
     const actions = el('div', 'model-row-actions');
-    const useBtn = el('button', 'model-row-btn', d.id === modelActiveId ? '已在使用' : '设为当前') as HTMLButtonElement;
+    const useBtn = el('button', 'model-row-btn', d.id === modelActiveId ? '已设为默认' : '设为默认') as HTMLButtonElement;
     useBtn.type = 'button';
+    useBtn.title = '设为默认模型：新对话与尚未单独选择模型的对话都会用它';
     useBtn.disabled = d.id === modelActiveId;
     useBtn.addEventListener('click', () => {
       readModelRows();
@@ -1447,16 +1551,15 @@ function renderModelList(host: HTMLElement): void {
       modelDirty = true;
       renderModelList(host);
     });
+    const saveBtn = el('button', 'model-row-btn primary', '保存') as HTMLButtonElement;
+    saveBtn.type = 'button';
+    saveBtn.title = '保存这套模型的配置，并折叠成简要列表行';
+    saveBtn.addEventListener('click', () => { void saveModelRow(d.id); });
     const delBtn = el('button', 'model-row-btn danger', '删除') as HTMLButtonElement;
     delBtn.type = 'button';
-    delBtn.addEventListener('click', () => {
-      readModelRows();
-      modelDrafts = modelDrafts.filter((x) => x.id !== d.id);
-      if (modelActiveId === d.id) modelActiveId = '';
-      modelDirty = true;
-      renderModelList(host);
-    });
+    delBtn.addEventListener('click', () => deleteModelRow(d.id, host));
     actions.appendChild(useBtn);
+    actions.appendChild(saveBtn);
     actions.appendChild(delBtn);
     head.appendChild(actions);
     row.appendChild(head);
@@ -1478,6 +1581,7 @@ function renderModelList(host: HTMLElement): void {
       ['low', 'low'],
       ['medium', 'medium'],
       ['high', 'high'],
+      ['max', 'max（部分服务商支持）'],
     ]));
     fields.appendChild(modelField('Temperature', 'model-temp', d.temperature,
       '默认（' + String(g?.temperature ?? 1) + '）', 'number', '留空 = 用默认值'));
@@ -1516,6 +1620,86 @@ function renderModelList(host: HTMLElement): void {
     renderModelList(host);
   });
   host.appendChild(addBtn);
+}
+
+/** 折叠态的一行：只展示 名称 / 模型名 / 思考强度，右侧「修改、删除」 */
+function renderModelSummary(row: HTMLElement, d: ModelDraft, host: HTMLElement): void {
+  const box = el('div', 'model-summary');
+  const main = el('div', 'model-summary-main');
+  main.appendChild(el('span', 'model-summary-name', d.name || d.id));
+  if (d.id === modelActiveId) main.appendChild(el('span', 'model-row-badge', '默认模型'));
+  box.appendChild(main);
+
+  const item = (label: string, value: string, cls: string, title: string): HTMLElement => {
+    const wrap = el('span', 'model-summary-item ' + cls);
+    wrap.appendChild(el('span', 'model-summary-k', label));
+    const v = el('span', 'model-summary-v', value);
+    v.title = title;
+    wrap.appendChild(v);
+    return wrap;
+  };
+  const meta = el('div', 'model-summary-meta');
+  meta.appendChild(item('模型名', d.model, 'model-summary-model', d.model));
+  meta.appendChild(item('思考强度', effortLabel(d.reasoningEffort), 'model-summary-effort',
+    d.reasoningEffort ? 'reasoning_effort=' + d.reasoningEffort : '未单独设置（用默认值）'));
+  box.appendChild(meta);
+  row.appendChild(box);
+
+  const actions = el('div', 'model-row-actions');
+  const editBtn = el('button', 'model-row-btn', '修改') as HTMLButtonElement;
+  editBtn.type = 'button';
+  editBtn.title = '展开编辑这套模型的全部字段';
+  editBtn.addEventListener('click', () => {
+    modelEditingIds.add(d.id);
+    renderModelList(host);
+  });
+  const delBtn = el('button', 'model-row-btn danger', '删除') as HTMLButtonElement;
+  delBtn.type = 'button';
+  delBtn.title = '从清单移除（点「保存设置」后生效）';
+  delBtn.addEventListener('click', () => deleteModelRow(d.id, host));
+  actions.appendChild(editBtn);
+  actions.appendChild(delBtn);
+  row.appendChild(actions);
+}
+
+/** 删除一套配置（两种形态共用）：只改草稿，「保存设置」时才落盘 */
+function deleteModelRow(id: string, host: HTMLElement): void {
+  readModelRows();
+  modelDrafts = modelDrafts.filter((x) => x.id !== id);
+  modelEditingIds.delete(id);
+  if (modelActiveId === id) modelActiveId = '';
+  modelDirty = true;
+  renderModelList(host);
+}
+
+/** 「保存」单个模型：提交整份多模型配置，成功后折叠为简要行 */
+async function saveModelRow(id: string): Promise<void> {
+  readModelRows();
+  const draft = modelDrafts.find((x) => x.id === id);
+  if (!draft) return;
+  if (!draft.model.trim()) {
+    toast('请先填写模型名再保存', true);
+    return;
+  }
+  const title = draft.name || draft.model;
+  const emptyOnes = modelDrafts.filter((x) => !x.model.trim());
+  try {
+    const data = await api<{ state: AppState }>('/api/settings', 'POST', collectSettings());
+    state = data.state;
+    syncModelDrafts();
+    // 服务端会跳过没填模型名的行：把它们放回草稿并保持展开，避免用户输入被吞掉
+    for (const e of emptyOnes) {
+      if (!modelDrafts.some((x) => x.id === e.id)) modelDrafts.push(e);
+      modelEditingIds.add(e.id);
+    }
+    renderModelSelect();
+    applyStatus();
+    const host = document.getElementById('modelList');
+    if (host) renderModelList(host);
+    toast('已保存：' + title);
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e), true);
+  }
 }
 
 /** 收集多模型编辑结果；没碰过这个分区就返回 null（不提交，保持服务端原值） */
@@ -1829,9 +2013,156 @@ function buildSettings(): void {
     }
     renderModelSection(body);
   }
+
+  if (section.id === 'account') {
+    body.appendChild(buildAccountSection());
+  }
+
+  if (section.id === 'about') {
+    const card = el('div', 'about-card');
+    const head = el('div', 'about-head');
+    head.appendChild(el('div', 'about-name', 'ContinuousAgent'));
+    head.appendChild(el('span', 'about-version', 'v' + APP_VERSION));
+    card.appendChild(head);
+    card.appendChild(el('p', 'about-desc',
+      '常驻本机的 TypeScript / 浏览器版通用智能体：agent 循环 + Web UI，可直接读写文件、执行命令、抓取网页、操作桌面与剪贴板。'));
+    card.appendChild(aboutLink('GitHub 仓库', APP_HOMEPAGE, '源码、更新记录与问题反馈'));
+    card.appendChild(aboutLink('使用手册', APP_HOMEPAGE + '/blob/main/readme_for_agent.md', '完整功能说明（readme_for_agent.md）'));
+    card.appendChild(aboutLink('项目介绍', APP_HOMEPAGE + '/blob/main/README.md', '定位差异、运行效率与 token 消耗'));
+    body.appendChild(card);
+    body.appendChild(el('p', 'section-note',
+      '服务默认只监听 127.0.0.1；配置与会话数据默认存放在 %APPDATA%\\ContinuousAgent，可用环境变量 CONTINUOUS_AGENT_DATA_DIR 覆盖。'));
+  }
+}
+
+/** 「关于」分区的一行外链：左侧标签 + 可点击地址（新窗口打开）+ 可选说明 */
+function aboutLink(label: string, href: string, note?: string): HTMLElement {
+  const row = el('div', 'about-link-row');
+  row.appendChild(el('span', 'about-link-label', label));
+  const a = el('a', 'about-link', href);
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  row.appendChild(a);
+  if (note) row.appendChild(el('span', 'about-link-note', note));
+  return row;
 }
 
 /** 打开设置面板（默认分区「多模型」）；空态按钮与顶栏按钮共用 */
+/** 账户分区里的一个密码输入框。 */
+function accountPwdField(label: string, placeholder: string): { wrap: HTMLElement; input: HTMLInputElement } {
+  const wrap = el('label', 'account-field');
+  wrap.appendChild(el('span', 'account-label', label));
+  const input = document.createElement('input');
+  input.type = 'password';
+  input.className = 'account-input';
+  input.placeholder = placeholder;
+  input.autocomplete = 'new-password';
+  wrap.appendChild(input);
+  return { wrap, input };
+}
+
+/** 设置面板「账户」分区：访问密码状态 + 修改/取消/退出登录 + 重新打开向导。 */
+function buildAccountSection(): HTMLElement {
+  const card = el('div', 'account-card');
+  const hasPwd = !!state?.settings.hasPassword;
+  const head = el('div', 'account-head');
+  head.appendChild(el('span', 'account-state ' + (hasPwd ? 'on' : 'off'), hasPwd ? '访问密码：已设置' : '访问密码：未设置（自动登录）'));
+  head.appendChild(el('span', 'account-note', hasPwd ? '打开界面需要输入密码' : '本机打开界面直接进入'));
+  card.appendChild(head);
+  card.appendChild(el('p', 'account-tip',
+    '密码不存明文：服务端用 scrypt 加盐哈希保存（16 字节随机盐 + 64 字节摘要，校验用定长比较）。修改或取消密码只用下面的输入框，与「保存设置」按钮无关。'));
+
+  const grid = el('div', 'account-grid');
+  const cur = accountPwdField('当前密码', hasPwd ? '没设过就留空' : '当前没有密码，留空即可');
+  const n1 = accountPwdField('新密码', '留空 = 取消密码（恢复自动登录）');
+  const n2 = accountPwdField('确认新密码', '再输入一次');
+  grid.appendChild(cur.wrap);
+  grid.appendChild(n1.wrap);
+  grid.appendChild(n2.wrap);
+  card.appendChild(grid);
+
+  const hint = el('p', 'account-hint', '');
+  card.appendChild(hint);
+
+  const actions = el('div', 'account-actions');
+  const save = el('button', 'btn primary', '保存密码');
+  save.type = 'button';
+  const cancel = el('button', 'btn ghost', '取消密码（改为自动登录）');
+  cancel.type = 'button';
+  actions.appendChild(save);
+  actions.appendChild(cancel);
+  card.appendChild(actions);
+
+  const actions2 = el('div', 'account-actions');
+  const reopen = el('button', 'btn ghost', '重新打开欢迎向导');
+  reopen.type = 'button';
+  const logout = el('button', 'btn ghost', '退出登录');
+  logout.type = 'button';
+  actions2.appendChild(reopen);
+  actions2.appendChild(logout);
+  card.appendChild(actions2);
+
+  const setHint = (text: string, cls: string): void => {
+    hint.textContent = text;
+    hint.className = 'account-hint' + (cls ? ' ' + cls : '');
+  };
+
+  const applyPassword = async (next: string): Promise<void> => {
+    const min = onboardMinLength();
+    if (next && next !== n2.input.value) { setHint('两次输入的新密码不一致', 'err'); return; }
+    if (next && next.length < min) { setHint('密码至少 ' + min + ' 位', 'err'); return; }
+    if (!next && !hasPwd) { setHint('当前没有密码，已经是自动登录。', ''); return; }
+    save.disabled = true;
+    cancel.disabled = true;
+    try {
+      const r = await api<{ token?: string; passwordSet?: boolean }>('/api/auth/password', 'POST', {
+        current: cur.input.value,
+        password: next,
+      });
+      if (r && r.token) setAuthToken(r.token);
+      authSnapshot = await fetchAuthSnapshot();
+      const on = !!(r && r.passwordSet);
+      setHint(next ? '密码已保存：下次打开界面需要输入。' : '已取消密码：恢复自动登录。', 'ok');
+      const stateEl = head.querySelector('.account-state');
+      if (stateEl) {
+        stateEl.className = 'account-state ' + (on ? 'on' : 'off');
+        stateEl.textContent = on ? '访问密码：已设置' : '访问密码：未设置（自动登录）';
+      }
+      const noteEl = head.querySelector('.account-note');
+      if (noteEl) noteEl.textContent = on ? '打开界面需要输入密码' : '本机打开界面直接进入';
+      cur.input.value = '';
+      n1.input.value = '';
+      n2.input.value = '';
+      void reloadState();
+    } catch (e) {
+      setHint(e instanceof Error ? e.message : String(e), 'err');
+    } finally {
+      save.disabled = false;
+      cancel.disabled = false;
+    }
+  };
+
+  save.addEventListener('click', () => void applyPassword(n1.input.value));
+  cancel.addEventListener('click', () => void applyPassword(''));
+  reopen.addEventListener('click', () => {
+    $('settingsOverlay').classList.add('hidden');
+    openOnboarding();
+  });
+  logout.addEventListener('click', () => {
+    void (async () => {
+      try {
+        await api('/api/auth/logout', 'POST', {});
+      } catch {
+        /* 令牌可能已失效，忽略 */
+      }
+      setAuthToken('');
+      location.reload();
+    })();
+  });
+  return card;
+}
+
 function openSettings(): void {
   syncModelDrafts();
   buildSettings();
@@ -1876,12 +2207,25 @@ function renderSessions(): void {
   const host = $('sessionList');
   if (!state) return;
   host.innerHTML = '';
+  type Row = AppState['sessions'][number];
+  // 子会话按 parentId 归到各自的主会话下面，渲染成二级子项
+  const byParent = new Map<string, Row[]>();
   for (const s of state.sessions) {
-    const item = el('div', 'session-item' + (s.id === sessionId ? ' active' : ''));
+    if (!s.parentId) continue;
+    const arr = byParent.get(s.parentId);
+    if (arr) arr.push(s);
+    else byParent.set(s.parentId, [s]);
+  }
+
+  const paint = (s: Row, sub: boolean): void => {
+    const item = el('div', 'session-item' + (sub ? ' sub' : '') + (s.id === sessionId ? ' active' : ''));
     item.dataset.id = s.id;
+    if (s.parentId) item.dataset.parent = s.parentId;
     const title = el('div', 'session-title');
+    if (sub) title.appendChild(el('span', 'session-branch', '↳'));
     if (s.running) title.appendChild(el('span', 'session-dot'));
     title.appendChild(document.createTextNode(s.title));
+    if (sub) item.title = '子会话（父会话 ' + s.parentId + '）';
     const meta = el('div', 'session-meta');
     meta.appendChild(el('span', '', timeAgo(s.updatedAt)));
     meta.appendChild(el('span', '', s.recordLength + ' 字符'));
@@ -1907,8 +2251,25 @@ function renderSessions(): void {
     item.appendChild(actions);
     item.addEventListener('click', () => void switchSession(s.id));
     host.appendChild(item);
+  };
+
+  const drawn = new Set<string>();
+  for (const s of state.sessions) {
+    if (s.parentId) continue;
+    paint(s, false);
+    drawn.add(s.id);
+    for (const c of byParent.get(s.id) ?? []) {
+      paint(c, true);
+      drawn.add(c.id);
+    }
+  }
+  // 父会话不在列表里的孤儿（父会话被删）也要显示，避免子会话凭空消失
+  for (const s of state.sessions) {
+    if (!s.parentId || drawn.has(s.id)) continue;
+    paint(s, true);
   }
 }
+
 
 async function switchSession(id: string): Promise<void> {
   if (!id || id === sessionId) return;
@@ -2252,10 +2613,14 @@ function bind(): void {
     const wanted = modelSelect.value;
     modelSelect.disabled = true;
     try {
-      const r = await api<{ activeModelId: string; model: string; state: AppState }>('/api/model/select', 'POST', { id: wanted });
+      // 会话级：带上 sessionId 只改本对话的模型，其它对话各自的模型不受影响
+      const r = await api<{ modelId?: string; model: string; state: AppState }>('/api/model/select', 'POST', {
+        id: wanted,
+        sessionId,
+      });
       state = r.state;
       renderModelSelect();
-      toast(wanted ? '已切换模型：' + r.model + '（下一轮生效）' : '已回到默认模型：' + r.model);
+      toast(wanted ? '已切换本对话的模型：' + r.model + '（下一轮生效）' : '本对话已回到默认模型：' + r.model);
     } catch (err) {
       // 失败时把下拉拨回服务端当前值，避免界面显示成功但实际没切换
       renderModelSelect();
@@ -2685,29 +3050,608 @@ function initLayoutResizers(): void {
   });
 }
 
-async function boot(): Promise<void> {
-  bind();
-  initLayoutResizers();
+/* ===================== 访问密码（登录） ===================== */
+
+/** 登录令牌在浏览器端的存放位置（服务端只存 sha256，这里是本机场景的明文令牌）。 */
+const AUTH_TOKEN_KEY = 'continuousagent.token';
+
+function authToken(): string {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function setAuthToken(token: string): void {
+  try {
+    if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
+    else localStorage.removeItem(AUTH_TOKEN_KEY);
+  } catch {
+    /* 隐私模式下 localStorage 不可写，忽略 */
+  }
+}
+
+interface AuthSnapshot {
+  passwordSet: boolean;
+  authenticated: boolean;
+  envToken: boolean;
+  minLength: number;
+  sessions: number;
+}
+
+let authSnapshot: AuthSnapshot | null = null;
+let loginPending = false;
+let appStarted = false;
+let eventsStarted = false;
+
+async function fetchAuthSnapshot(): Promise<AuthSnapshot | null> {
+  try {
+    const resp = await fetch('/api/auth/state');
+    if (!resp.ok) return null;
+    return (await resp.json()) as AuthSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+function hideLoginGate(): void {
+  const gate = document.getElementById('loginGate');
+  if (!gate) return;
+  gate.classList.add('hidden');
+  gate.textContent = '';
+}
+
+/** 未登录 / 令牌失效时盖住整个界面；登录成功后继续正常启动。 */
+function showLoginGate(reason?: string): void {
+  const gate = document.getElementById('loginGate');
+  if (!gate) return;
+  gate.textContent = '';
+  gate.classList.remove('hidden');
+  const card = el('div', 'login-card');
+  const logo = el('div', 'login-logo');
+  const img = document.createElement('img');
+  img.src = '/assets/logo.svg';
+  img.alt = 'ContinuousAgent';
+  logo.appendChild(img);
+  card.appendChild(logo);
+  card.appendChild(el('h2', 'login-title', '需要访问密码'));
+  card.appendChild(el('p', 'login-note', reason || '本服务已设置访问密码，输入后即可继续使用。密码以 scrypt 加盐哈希保存，服务端不存明文。'));
+  const input = document.createElement('input');
+  input.type = 'password';
+  input.className = 'login-input';
+  input.placeholder = '访问密码';
+  input.autocomplete = 'current-password';
+  card.appendChild(input);
+  const hint = el('p', 'login-hint', '');
+  card.appendChild(hint);
+  const btn = el('button', 'btn primary login-btn', '登录');
+  btn.type = 'button';
+  card.appendChild(btn);
+  card.appendChild(el('p', 'login-foot', '密码可在「设置 → 账户」里修改或取消；取消后恢复自动登录。'));
+  gate.appendChild(card);
+
+  const submit = async (): Promise<void> => {
+    if (loginPending) return;
+    const password = input.value;
+    if (!password) {
+      hint.textContent = '请输入访问密码';
+      input.focus();
+      return;
+    }
+    loginPending = true;
+    btn.disabled = true;
+    hint.textContent = '验证中…';
+    try {
+      const resp = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data: any = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        hint.textContent = (data && data.error) || ('登录失败（HTTP ' + resp.status + '）');
+        return;
+      }
+      setAuthToken(String((data && data.token) || ''));
+      hideLoginGate();
+      authSnapshot = await fetchAuthSnapshot();
+      await startApp();
+    } catch (e) {
+      hint.textContent = '登录失败：' + (e instanceof Error ? e.message : String(e));
+    } finally {
+      loginPending = false;
+      btn.disabled = false;
+    }
+  };
+  btn.addEventListener('click', () => void submit());
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      void submit();
+    }
+  });
+  window.setTimeout(() => input.focus(), 30);
+}
+
+/* ===================== 初始化欢迎向导 ===================== */
+
+/** 快速模型设置的常见服务商预设（都是 OpenAI 兼容接口）。 */
+const PROVIDER_PRESETS: Array<{ value: string; label: string; apiBaseUrl: string; model: string }> = [
+  { value: 'openai', label: 'OpenAI', apiBaseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  { value: 'deepseek', label: 'DeepSeek', apiBaseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { value: 'moonshot', label: '月之暗面 Kimi', apiBaseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+  { value: 'qwen', label: '通义千问（DashScope）', apiBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  { value: 'zhipu', label: '智谱 GLM', apiBaseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
+  { value: 'ollama', label: '本机 Ollama', apiBaseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b' },
+  { value: 'custom', label: '自定义（OpenAI 兼容）', apiBaseUrl: '', model: '' },
+];
+
+const ONBOARD_STEPS = ['主题', '昵称', '密码', '模型', '工作空间'];
+
+interface OnboardDraft {
+  theme: 'dark' | 'light';
+  userName: string;
+  password: string;
+  password2: string;
+  provider: string;
+  apiBaseUrl: string;
+  model: string;
+  apiKey: string;
+  skipModel: boolean;
+  workspacePath: string;
+}
+
+let onboardDraft: OnboardDraft | null = null;
+let onboardStep = 0;
+let onboardBrowsePath = '';
+let onboardBrowseEl: HTMLElement | null = null;
+
+function onboardMinLength(): number {
+  return authSnapshot?.minLength || 6;
+}
+
+function openOnboarding(): void {
+  const overlay = document.getElementById('onboardOverlay');
+  if (!overlay) return;
+  const s = state?.settings;
+  const preset = PROVIDER_PRESETS[0];
+  onboardDraft = {
+    theme: s?.theme === 'light' ? 'light' : 'dark',
+    userName: s?.userName || '',
+    password: '',
+    password2: '',
+    provider: preset.value,
+    apiBaseUrl: s?.apiBaseUrl || preset.apiBaseUrl,
+    model: s?.model || preset.model,
+    apiKey: '',
+    skipModel: (s?.modelProfiles || []).length > 0,
+    workspacePath: s?.workspacePath || '',
+  };
+  onboardStep = 0;
+  onboardBrowsePath = '';
+  onboardBrowseEl = null;
+  overlay.classList.remove('hidden');
+  overlay.textContent = '';
+  renderOnboarding();
+}
+
+function closeOnboarding(): void {
+  const overlay = document.getElementById('onboardOverlay');
+  if (overlay) {
+    overlay.classList.add('hidden');
+    overlay.textContent = '';
+  }
+  onboardDraft = null;
+  onboardBrowseEl = null;
+}
+
+function onboardHint(text: string, isError = false): void {
+  const hint = document.getElementById('onboardHint');
+  if (!hint) return;
+  hint.textContent = text;
+  hint.className = 'onboard-hint' + (isError ? ' err' : (text ? ' ok' : ''));
+}
+
+/** 一行输入框（label + input），输入即写回草稿（不重绘，避免失焦）。 */
+function onboardInput(label: string, value: string, placeholder: string, type: 'text' | 'password', onChange: (v: string) => void, id?: string): HTMLElement {
+  const field = el('label', 'onboard-field');
+  field.appendChild(el('span', 'onboard-label', label));
+  const input = document.createElement('input');
+  input.type = type;
+  input.className = 'onboard-input';
+  input.value = value;
+  if (id) input.id = id;
+  if (placeholder) input.placeholder = placeholder;
+  input.spellcheck = false;
+  input.addEventListener('input', () => onChange(input.value));
+  field.appendChild(input);
+  return field;
+}
+
+function renderOnboarding(): void {
+  const overlay = document.getElementById('onboardOverlay');
+  const d = onboardDraft;
+  if (!overlay || !d) return;
+  overlay.textContent = '';
+  const card = el('div', 'onboard-card');
+
+  const head = el('div', 'onboard-head');
+  head.appendChild(el('div', 'onboard-brand', 'ContinuousAgent 初始化'));
+  const skipAll = el('button', 'onboard-skip', '跳过向导');
+  skipAll.type = 'button';
+  skipAll.addEventListener('click', () => void finishOnboarding(true));
+  head.appendChild(skipAll);
+  card.appendChild(head);
+
+  const steps = el('div', 'onboard-steps');
+  ONBOARD_STEPS.forEach((name, i) => {
+    steps.appendChild(el('span', 'onboard-step' + (i === onboardStep ? ' active' : '') + (i < onboardStep ? ' done' : ''), (i + 1) + ' ' + name));
+  });
+  card.appendChild(steps);
+
+  const body = el('div', 'onboard-body');
+  body.appendChild(el('h3', 'onboard-title', '第 ' + (onboardStep + 1) + ' 步 / 共 ' + ONBOARD_STEPS.length + ' 步：' + ONBOARD_STEPS[onboardStep]));
+  body.appendChild(onboardingStepBody(onboardStep));
+  card.appendChild(body);
+
+  card.appendChild(el('p', 'onboard-hint', '')).id = 'onboardHint';
+
+  const foot = el('div', 'onboard-foot');
+  const prev = el('button', 'btn ghost', '上一步');
+  prev.type = 'button';
+  prev.disabled = onboardStep === 0;
+  prev.addEventListener('click', () => {
+    if (onboardStep > 0) {
+      onboardStep -= 1;
+      renderOnboarding();
+    }
+  });
+  foot.appendChild(prev);
+  const last = onboardStep === ONBOARD_STEPS.length - 1;
+  const next = el('button', 'btn primary', last ? '完成' : '下一步');
+  next.type = 'button';
+  next.id = 'onboardNext';
+  next.addEventListener('click', () => void advanceOnboarding());
+  foot.appendChild(next);
+  card.appendChild(foot);
+
+  overlay.appendChild(card);
+}
+
+function onboardingStepBody(step: number): HTMLElement {
+  const d = onboardDraft!;
+  const wrap = el('div', 'onboard-step-body');
+
+  if (step === 0) {
+    wrap.appendChild(el('p', 'onboard-note', '界面主题。点选立即预览，走完向导后会保存到服务端设置（也可随时在「设置 → 外观」里切换）。'));
+    const row = el('div', 'onboard-choice-row');
+    const themes: Array<'dark' | 'light'> = ['dark', 'light'];
+    themes.forEach((theme) => {
+      const btn = el('button', 'onboard-choice' + (d.theme === theme ? ' active' : ''));
+      btn.type = 'button';
+      btn.appendChild(el('div', 'onboard-choice-icon', theme === 'dark' ? '🌙' : '☀️'));
+      btn.appendChild(el('div', 'onboard-choice-title', theme === 'dark' ? '深色（默认）' : '白天'));
+      btn.appendChild(el('div', 'onboard-choice-note', theme === 'dark' ? '长时间阅读更舒适' : '强光环境下更清晰'));
+      btn.addEventListener('click', () => {
+        d.theme = theme;
+        applyTheme(theme); // 即时预览，不落盘
+        renderOnboarding();
+      });
+      row.appendChild(btn);
+    });
+    wrap.appendChild(row);
+    return wrap;
+  }
+
+  if (step === 1) {
+    wrap.appendChild(el('p', 'onboard-note', '昵称会用在 agent 对话中：每轮请求的运行时上下文都会带上它，agent 会用这个名字称呼你，它也会体现在工作记录与笔记里。'));
+    wrap.appendChild(onboardInput('用户昵称', d.userName, '例如：小林（可以留空，随时在设置里填）', 'text', (v) => { d.userName = v; }));
+    return wrap;
+  }
+
+  if (step === 2) {
+    wrap.appendChild(el('p', 'onboard-note', '留空 = 自动登录：本机打开界面直接进入，不需要输密码。设置后打开界面需先输入密码；密码以 scrypt 加盐哈希保存（服务端不存明文），可随时在「设置 → 账户」里修改或取消。'));
+    wrap.appendChild(el('p', 'onboard-note dim', '这是防止同一台机器上别人顺手打开界面的轻量保护，不是网络层加密；服务默认只监听 127.0.0.1。'));
+    wrap.appendChild(onboardInput('访问密码', d.password, '留空 = 自动登录', 'password', (v) => { d.password = v; }));
+    wrap.appendChild(onboardInput('确认密码', d.password2, '再输入一次', 'password', (v) => { d.password2 = v; }));
+    return wrap;
+  }
+
+  if (step === 3) {
+    wrap.appendChild(el('p', 'onboard-note', '快速模型设置：选一个服务商（或自定义 OpenAI 兼容地址），填模型名与 API 密钥。完成后会新增为一个模型并设为当前使用；密钥只存在本机数据目录。'));
+    const selField = el('label', 'onboard-field');
+    selField.appendChild(el('span', 'onboard-label', '服务商'));
+    const select = document.createElement('select');
+    select.className = 'onboard-input';
+    PROVIDER_PRESETS.forEach((p) => {
+      const opt = document.createElement('option');
+      opt.value = p.value;
+      opt.textContent = p.label;
+      if (p.value === d.provider) opt.selected = true;
+      select.appendChild(opt);
+    });
+    select.addEventListener('change', () => {
+      d.provider = select.value;
+      const preset = PROVIDER_PRESETS.find((p) => p.value === d.provider);
+      if (preset && preset.value !== 'custom') {
+        d.apiBaseUrl = preset.apiBaseUrl;
+        d.model = preset.model;
+        renderOnboarding();
+      }
+    });
+    selField.appendChild(select);
+    wrap.appendChild(selField);
+    wrap.appendChild(onboardInput('API 地址', d.apiBaseUrl, 'https://api.openai.com/v1', 'text', (v) => { d.apiBaseUrl = v; }));
+    wrap.appendChild(onboardInput('模型名', d.model, 'gpt-4o-mini / deepseek-chat / qwen-plus …', 'text', (v) => { d.model = v; }));
+    wrap.appendChild(onboardInput('API 密钥', d.apiKey, 'sk-…（可留空，稍后填）', 'password', (v) => { d.apiKey = v; }));
+    const check = el('label', 'onboard-check');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = d.skipModel;
+    box.addEventListener('change', () => { d.skipModel = box.checked; });
+    check.appendChild(box);
+    const txt = el('span', 'onboard-check-text');
+    txt.appendChild(el('div', '', '暂时跳过模型设置'));
+    txt.appendChild(el('div', 'onboard-check-hint', (state?.settings.modelProfiles || []).length > 0
+      ? '已有模型，可以保持现状，稍后在「设置 → 多模型」里增删。'
+      : '稍后在「设置 → 多模型」里添加；未配置模型前无法开始对话。'));
+    check.appendChild(txt);
+    wrap.appendChild(check);
+    return wrap;
+  }
+
+  // step 4：工作空间
+  wrap.appendChild(el('p', 'onboard-note', '工作空间是 agent 唯一允许写入文件的目录：命令默认在这里执行，新建的文件、会话的工作记录与笔记也都在这里。建议选一个空目录或专门的项目目录。'));
+  const field = el('label', 'onboard-field');
+  field.appendChild(el('span', 'onboard-label', '工作空间路径'));
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'onboard-input';
+  input.id = 'onboardWs';
+  input.value = d.workspacePath;
+  input.spellcheck = false;
+  input.placeholder = '例如 C:\\Users\\<你>\\Documents\\ContinuousAgentWorkspace';
+  input.addEventListener('input', () => { d.workspacePath = input.value; });
+  field.appendChild(input);
+  wrap.appendChild(field);
+
+  const actions = el('div', 'onboard-actions');
+  const browse = el('button', 'btn ghost', '浏览…');
+  browse.type = 'button';
+  browse.addEventListener('click', () => void toggleOnboardBrowse(d.workspacePath || onboardBrowsePath));
+  actions.appendChild(browse);
+  const useDefault = el('button', 'btn ghost', '使用默认' );
+  useDefault.type = 'button';
+  useDefault.addEventListener('click', () => void fillOnboardDefaultWorkspace());
+  actions.appendChild(useDefault);
+  wrap.appendChild(actions);
+  return wrap;
+}
+
+async function fillOnboardDefaultWorkspace(): Promise<void> {
+  try {
+    const r = await api<{ path: string }>('/api/fs/list');
+    if (!onboardDraft || !r || !r.path) return;
+    onboardDraft.workspacePath = r.path;
+    const input = document.getElementById('onboardWs') as HTMLInputElement | null;
+    if (input) input.value = r.path;
+  } catch (e) {
+    onboardHint('获取默认工作空间失败：' + (e instanceof Error ? e.message : String(e)), true);
+  }
+}
+
+async function toggleOnboardBrowse(path: string): Promise<void> {
+  if (onboardBrowseEl && onboardBrowseEl.isConnected) {
+    onboardBrowseEl.remove();
+    onboardBrowseEl = null;
+    return;
+  }
+  await loadOnboardBrowse(path);
+}
+
+async function loadOnboardBrowse(path: string): Promise<void> {
+  const host = document.querySelector('.onboard-step-body');
+  if (!host) return;
+  if (onboardBrowseEl) onboardBrowseEl.remove();
+  const panel = el('div', 'onboard-browse');
+  panel.appendChild(el('div', 'onboard-browse-path', '读取目录…'));
+  host.appendChild(panel);
+  onboardBrowseEl = panel;
+  try {
+    const r = await api<{
+      path: string; exists: boolean; parent: string; error: string;
+      dirs: Array<{ name: string; path: string }>;
+      shortcuts: Array<{ label: string; path: string }>;
+    }>('/api/fs/list' + (path ? '?path=' + encodeURIComponent(path) : ''));
+    if (!panel.isConnected) return;
+    onboardBrowsePath = r.path;
+    if (onboardDraft) onboardDraft.workspacePath = r.path;
+    const input = document.getElementById('onboardWs') as HTMLInputElement | null;
+    if (input) input.value = r.path;
+    panel.textContent = '';
+
+    const head = el('div', 'onboard-browse-head');
+    head.appendChild(el('span', 'onboard-browse-path', r.path));
+    const use = el('button', 'btn primary', '用这个目录');
+    use.type = 'button';
+    use.addEventListener('click', () => {
+      if (onboardDraft) onboardDraft.workspacePath = r.path;
+      renderOnboarding();
+    });
+    head.appendChild(use);
+    panel.appendChild(head);
+
+    if (r.error) panel.appendChild(el('div', 'onboard-browse-err', r.error));
+
+    const nav = el('div', 'onboard-browse-nav');
+    if (r.parent) {
+      const up = el('button', 'onboard-dir up', '.. 上级目录');
+      up.type = 'button';
+      up.addEventListener('click', () => void loadOnboardBrowse(r.parent));
+      nav.appendChild(up);
+    }
+    (r.shortcuts || []).forEach((s) => {
+      const b = el('button', 'onboard-dir shortcut', s.label);
+      b.type = 'button';
+      b.addEventListener('click', () => void loadOnboardBrowse(s.path));
+      nav.appendChild(b);
+    });
+    panel.appendChild(nav);
+
+    const list = el('div', 'onboard-dir-list');
+    (r.dirs || []).forEach((dir) => {
+      const b = el('button', 'onboard-dir', dir.name);
+      b.type = 'button';
+      b.title = dir.path;
+      b.addEventListener('click', () => void loadOnboardBrowse(dir.path));
+      list.appendChild(b);
+    });
+    if (!r.dirs || r.dirs.length === 0) list.appendChild(el('div', 'onboard-dir empty', '（没有子目录）'));
+    panel.appendChild(list);
+  } catch (e) {
+    panel.textContent = '';
+    panel.appendChild(el('div', 'onboard-browse-err', '读取失败：' + (e instanceof Error ? e.message : String(e))));
+  }
+}
+
+function validateOnboardStep(step: number): string {
+  const d = onboardDraft;
+  if (!d) return '';
+  if (step === 1 && d.userName.trim().length > 40) return '昵称请控制在 40 个字符内';
+  if (step === 2) {
+    const min = onboardMinLength();
+    if (d.password || d.password2) {
+      if (d.password !== d.password2) return '两次输入的密码不一致';
+      if (d.password.length < min) return '密码至少 ' + min + ' 位';
+    }
+  }
+  if (step === 3 && !d.skipModel) {
+    if (!/^https?:\/\//i.test(d.apiBaseUrl.trim())) return 'API 地址需要以 http:// 或 https:// 开头';
+    if (!d.model.trim()) return '请填模型名（例如 gpt-4o-mini）';
+  }
+  if (step === 4) {
+    const p = d.workspacePath.trim();
+    if (!p) return '请选择或填写工作空间路径';
+    if (!/^([a-zA-Z]:[\\/]|\\)/.test(p) && !p.startsWith('/')) return '请填写绝对路径（例如 C:\\Users\\<你>\\Documents\\ContinuousAgentWorkspace）';
+  }
+  return '';
+}
+
+async function advanceOnboarding(): Promise<void> {
+  const err = validateOnboardStep(onboardStep);
+  if (err) {
+    onboardHint(err, true);
+    return;
+  }
+  onboardHint('');
+  if (onboardStep < ONBOARD_STEPS.length - 1) {
+    onboardStep += 1;
+    renderOnboarding();
+    return;
+  }
+  await finishOnboarding(false);
+}
+
+/** 走完（或跳过）向导：把草稿写进服务端设置；密码走独立接口（不经过 /api/settings）。 */
+async function finishOnboarding(skip: boolean): Promise<void> {
+  const d = onboardDraft;
+  const btn = document.getElementById('onboardNext') as HTMLButtonElement | null;
+  if (btn) btn.disabled = true;
+  try {
+    if (skip || !d) {
+      await api('/api/settings', 'POST', { onboarded: true });
+      closeOnboarding();
+      toast('已跳过欢迎向导：随时可以在「设置 → 账户 → 重新打开欢迎向导」里继续配置。');
+      return;
+    }
+    const min = onboardMinLength();
+    const patch: Record<string, unknown> = { onboarded: true, theme: d.theme };
+    const name = d.userName.trim();
+    if (name) patch.userName = name;
+    const ws = d.workspacePath.trim();
+    if (ws) patch.workspacePath = ws;
+
+    // 1) 密码：先设密码（拿到令牌后，后续请求自动带 Authorization）
+    if (d.password) {
+      if (d.password !== d.password2) throw new Error('两次输入的密码不一致');
+      if (d.password.length < min) throw new Error('密码至少 ' + min + ' 位');
+      const r = await api<{ token?: string }>('/api/auth/password', 'POST', { current: '', password: d.password });
+      if (r && r.token) setAuthToken(r.token);
+      authSnapshot = await fetchAuthSnapshot();
+    }
+    // 2) 设置：主题 / 昵称 / 工作空间 / 已初始化标记
+    await api('/api/settings', 'POST', patch);
+    // 3) 模型：新增一个并设为当前
+    let modelNote = '';
+    if (!d.skipModel) {
+      const r = await api<{ id?: string; message?: string }>('/api/models/quick', 'POST', {
+        name: d.model.trim(),
+        apiBaseUrl: d.apiBaseUrl.trim(),
+        model: d.model.trim(),
+        apiKey: d.apiKey.trim(),
+      });
+      modelNote = r && r.message ? String(r.message) : ('已添加模型 ' + d.model.trim() + ' 并设为当前。');
+    }
+    await reloadState();
+    closeOnboarding();
+    applyTheme((state?.settings.theme === 'light' ? 'light' : d.theme));
+    if (modelNote) toast(modelNote + ' 初始化完成。');
+    else toast(d.skipModel ? '初始化完成（模型可稍后在「设置 → 多模型」里添加）。' : '初始化完成，可以开始对话了。');
+  } catch (e) {
+    onboardHint('保存失败：' + (e instanceof Error ? e.message : String(e)), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* ===================== 启动流程 ===================== */
+
+async function reloadAndWire(): Promise<void> {
   const params = new URLSearchParams(location.search);
   const fromUrl = params.get('session') || '';
   const saved = fromUrl || localStorage.getItem('continuousagent.session') || localStorage.getItem('gameagent.session') || '';
   try {
     await reloadState(saved || undefined);
   } catch (e) {
+    // 401 已由 api() 弹出登录遮罩，这里不再叠一条 toast
+    if (e instanceof Error && e.message.indexOf('HTTP 401') >= 0) return;
     toast('加载状态失败: ' + (e instanceof Error ? e.message : String(e)), true);
   }
   if (params.get('settings') === '1') {
     openSettings();
   }
-  // 初始化提示：还没添加任何模型时，提醒先去「设置 → 多模型」添加
-  if (state && !hasModelConfigured()) {
+  // 首次启动：还没走过欢迎向导 → 自动打开
+  if (state && !state.settings.onboarded) {
+    openOnboarding();
+  } else if (state && !hasModelConfigured()) {
     toast('还没有添加模型：请在「⚙ 设置」→「多模型」点「+ 添加模型」，填模型名、API 地址与密钥后再开始对话。');
   }
-  connectEvents();
+  if (!state) return;
+  if (!eventsStarted) {
+    eventsStarted = true;
+    connectEvents();
+  }
   void refreshWindows();
   window.setInterval(() => {
     if (!state?.status.running) void refreshWindows();
   }, 8000);
+}
+
+async function startApp(): Promise<void> {
+  appStarted = true;
+  await reloadAndWire();
+}
+
+async function boot(): Promise<void> {
+  bind();
+  initLayoutResizers();
+  authSnapshot = await fetchAuthSnapshot();
+  if (authSnapshot && authSnapshot.passwordSet && !authSnapshot.authenticated) {
+    showLoginGate();
+    return;
+  }
+  await startApp();
 }
 
 void boot();

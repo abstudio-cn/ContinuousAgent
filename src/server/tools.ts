@@ -3,16 +3,18 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import type { SessionSearchReport, WindowInfo } from '../shared/types.js';
-import { NOTES_MAX_CHARS, TIP_MAX_CHARS } from '../shared/prompt.js';
+import { TIP_MAX_CHARS } from '../shared/prompt.js';
 import type { ServerSettings } from './settings.js';
 import type { GlobalTipsStore } from './tips.js';
-import { WorkNotesService, WorkRecordService } from './record.js';
+import { formatCharLimit, WorkNotesService, WorkRecordService } from './record.js';
 import { ensureDir, isInsideWorkspace, normalizePath, stamp, timeLabel } from './paths.js';
 import { NativeBridge } from './native.js';
 import { ChangedBackupStore } from './backup.js';
 import type { ToolSpec } from './llm.js';
 import { buildInvocation, type PluginAuditRequest, type PluginRegistry } from './plugins.js';
-import { SCENES, enhanceToolDescription, getScene, isSceneId, sceneGuideBlock, type SceneId } from '../shared/scenes.js';
+import { SCENES, enhanceToolDescription, getScene, isSceneId, sceneGuideBlock, type SceneId } from '../shared/scenes.js'
+import { DOC_KINDS, OfficeError, OfficeStore, TODO_STATUSES, formatTodoList, isDocKind, todoStatusLabel, todayText } from './office.js'
+import type { DocKind } from './office.js';
 
 export interface ToolResult {
   text: string;
@@ -329,6 +331,31 @@ export interface AccessBroker {
   ask(target: string, reason: string, kind: 'read' | 'write'): Promise<boolean>;
 }
 
+/** 子会话发布请求：主会话用 spawn_sub_session 派发一个异步子任务。 */
+export interface SubSessionRequest {
+  title: string;
+  prompt: string;
+}
+
+/** 子会话发布结果：成功返回新会话 id 与生效场景，失败给原因。 */
+export interface SubSessionSpawnResult {
+  ok: boolean;
+  sessionId?: string;
+  title?: string;
+  scene?: string;
+  error?: string;
+}
+
+/** 子会话进度快照：供 sub_session_status 汇总回主会话。 */
+export interface SubSessionProgress {
+  id: string;
+  title: string;
+  running: boolean;
+  status: string;
+  turn: number;
+  lastText: string;
+}
+
 /** 解析多行路径列表（忽略空行与注释）。 */
 function parsePathList(raw: string): string[] {
   return (raw || '')
@@ -361,16 +388,50 @@ const READ_FILE_MAX_BYTES = 1024 * 1024;
 /** 截断时最多回退多少字节以对齐到行首（回退过多会让单页有效内容变少）。 */
 const READ_LINE_ALIGN_SLACK = 4096;
 
+/** 跨会话执行器共享的状态：目标窗口 + 改动前备份仓库。 */
+interface ToolSharedState {
+  target: TargetInfo | null;
+  backups: ChangedBackupStore | null;
+}
+
 export class ToolExecutor {
-  private targetInfo: TargetInfo | null = null;
+  /**
+   * 跨会话执行器共享的状态：目标窗口 + 改动前备份仓库。
+   * 多会话并行时所有会话面对的是同一台桌面、同一个工作空间：各持一份会导致
+   * 「A 会话选完窗口，B 会话与 /api/state 仍看到旧目标」。默认自持，服务级执行器
+   * 用 shareDesktopState() 让按会话创建的执行器共享同一份引用。
+   */
+  private ownSharedState: ToolSharedState = { target: null, backups: null };
+  private sharedState: ToolSharedState | null = null;
+
+  private get shared(): ToolSharedState {
+    return this.sharedState ?? this.ownSharedState;
+  }
+
+  /** 与另一个执行器共享目标窗口与备份仓库（多会话并行；调用方通常传服务级执行器）。 */
+  shareDesktopState(owner: ToolExecutor): void {
+    this.sharedState = owner.shared;
+  }
+
+  /** 当前目标窗口（多会话共享：任何会话选定后其它会话立即看到同一目标）。 */
+  private get targetInfo(): TargetInfo | null {
+    return this.shared.target;
+  }
+
+  private set targetInfo(v: TargetInfo | null) {
+    this.shared.target = v;
+  }
 
   private origin = { hwnd: '', x: 0, y: 0, at: 0 };
-  private session = { id: '', title: '', recordPath: '', notesPath: '' };
+  private session = { id: '', title: '', recordPath: '', notesPath: '', sharedNotes: false, subSession: false };
 
   /** 本会话已授权的额外可写目录（由外层按会话注入并持久化）。 */
   private grantedPaths: string[] = [];
   /** 本会话已授权的额外可读目录（仅在「读取申请（严格模式）」开启时生效）。 */
   private readGrantedPaths: string[] = [];
+  /** 从父会话继承来的可写 / 可读目录：白名单已并入上面两个字段，这里只用于提示词里说明来源。 */
+  private inheritedGrantedPaths: string[] = [];
+  private inheritedReadPaths: string[] = [];
   private broker: AccessBroker | null = null;
 
   /** 插件注册表：null 表示插件系统未接线（此时插件工具一律不存在）。 */
@@ -394,12 +455,26 @@ export class ToolExecutor {
     | ((query: string, opts: { scope?: 'chat' | 'all'; maxGroups?: number; maxPerSession?: number }) => SessionSearchReport)
     | null = null;
 
+  /**
+   * 子会话发布代理：由外层创建子会话、异步启动并回传进度；null = 当前环境不支持子会话。
+   * 参数是父会话 id（子会话执行器里不允许再发布，故不会用到）。
+   */
+  private subSessionSpawner: ((parentId: string, req: SubSessionRequest) => SubSessionSpawnResult) | null = null;
+  /** 子会话进度查询代理：按父会话 id 取各子会话的当前状态。 */
+  private subSessionLister: ((parentId: string) => SubSessionProgress[]) | null = null;
+
   /** 后台命令任务（background / wait_ms 转后台），键为 exec-N。 */
   private jobs = new Map<string, ShellJob>();
   private jobSeq = 0;
 
-  /** 改动前备份（目录由工作空间解析，故不占用构造参数）。 */
-  private backupsStore: ChangedBackupStore | null = null;
+  /** 改动前备份（目录由工作空间解析，故不占用构造参数；多会话共享同一份仓库）。 */
+  private get backupsStore(): ChangedBackupStore | null {
+    return this.shared.backups;
+  }
+
+  private set backupsStore(v: ChangedBackupStore | null) {
+    this.shared.backups = v;
+  }
 
   constructor(
     private settings: ServerSettings,
@@ -436,6 +511,16 @@ export class ToolExecutor {
     this.sessionSearcher = fn;
   }
 
+  /** 注册子会话发布代理（外层创建会话 + 异步启动 + 进度回传）。 */
+  setSubSessionSpawner(fn: ((parentId: string, req: SubSessionRequest) => SubSessionSpawnResult) | null): void {
+    this.subSessionSpawner = fn;
+  }
+
+  /** 注册子会话进度查询代理（外层读会话元数据与运行时状态）。 */
+  setSubSessionLister(fn: ((parentId: string) => SubSessionProgress[]) | null): void {
+    this.subSessionLister = fn;
+  }
+
   /** 覆盖本会话的授权白名单。 */
   setGrants(paths: string[]): void {
     this.grantedPaths = paths.map((p) => normalizePath(p)).filter((p) => !!p);
@@ -463,6 +548,19 @@ export class ToolExecutor {
     const p = normalizePath(target);
     if (!p) return;
     if (!this.readGrantedPaths.some((g) => g.toLowerCase() === p.toLowerCase())) this.readGrantedPaths.push(p);
+  }
+
+  /**
+   * 子会话：一并下发「从父会话继承来的目录」（白名单由 setGrants/setReadGrants 负责，
+   * 这里只用于提示词里说明这些权限的来源，避免模型重复向用户申请）。
+   */
+  setInheritedGrants(writable: string[], readable: string[]): void {
+    this.inheritedGrantedPaths = writable.map((p) => normalizePath(p)).filter((p) => !!p);
+    this.inheritedReadPaths = readable.map((p) => normalizePath(p)).filter((p) => !!p);
+  }
+
+  get inheritedGrants(): { writable: string[]; readable: string[] } {
+    return { writable: [...this.inheritedGrantedPaths], readable: [...this.inheritedReadPaths] };
   }
 
   /** 写权限判定：工作空间、设置里的永久白名单、本会话已授权目录。 */
@@ -493,9 +591,36 @@ export class ToolExecutor {
     return err('严格读取模式：' + target + ' 不在工作空间或已授权可读目录内。请先调用 request_read_access 申请（用户确认后本会话有效），或在正文说明需要用户手动放行。');
   }
 
-  /** 绑定当前会话：记录与笔记按会话路径读写，实现隔离。 */
-  bindSession(session: { id: string; title: string; recordPath: string; notesPath: string }): void {
-    this.session = session;
+  /**
+   * 绑定当前会话：记录与笔记按会话路径读写，实现隔离。
+   * 子会话传 sharedNotes=true（笔记指向父会话、只读）与 subSession=true。
+   */
+  bindSession(session: {
+    id: string;
+    title: string;
+    recordPath: string;
+    notesPath: string;
+    sharedNotes?: boolean;
+    subSession?: boolean;
+  }): void {
+    this.session = {
+      id: session.id,
+      title: session.title,
+      recordPath: session.recordPath,
+      notesPath: session.notesPath,
+      sharedNotes: !!session.sharedNotes,
+      subSession: !!session.subSession,
+    };
+  }
+
+  /** 当前执行器服务的会话是否为子会话。 */
+  get isSubSession(): boolean {
+    return this.session.subSession;
+  }
+
+  /** 子会话是否对技巧库只读（只有子会话成立）。 */
+  private get subSessionTools(): boolean {
+    return this.session.subSession;
   }
 
   get sessionId(): string {
@@ -503,11 +628,11 @@ export class ToolExecutor {
   }
 
   get record(): WorkRecordService {
-    return new WorkRecordService(this.session.recordPath, this.settings.workspacePath);
+    return new WorkRecordService(this.session.recordPath, this.settings.workspacePath, this.settings.recordMaxChars);
   }
 
   get notes(): WorkNotesService {
-    return new WorkNotesService(this.session.notesPath, this.settings.workspacePath);
+    return new WorkNotesService(this.session.notesPath, this.settings.workspacePath, this.settings.notesMaxChars);
   }
 
   updateSettings(settings: ServerSettings): void {
@@ -562,11 +687,22 @@ export class ToolExecutor {
   runtimeContext(notesLength?: number, sessionId?: string): string {
     const s = this.settings;
     const lines: string[] = [];
+    // 用户昵称（初始化向导填写）：只进运行时上下文，不动静态提示词前缀
+    const userName = (this.settings.userName || '').trim();
+    if (userName) lines.push('- 用户昵称: ' + userName + '（回复时用这个称呼指代用户，自然即可，不必每句重复）');
     lines.push('- 当前会话: ' + (this.session.title || '(未命名)') + '（各会话的工作记录与笔记互相隔离）');
     lines.push('- 工作空间（唯一允许写入的目录）: ' + s.workspacePath);
-    lines.push('- 工作记录文件: ' + this.record.recordPath);
-    lines.push('- 工作笔记文件: ' + this.notes.notesPath + '（长期知识库，上限 ' + NOTES_MAX_CHARS +
+    lines.push('- 工作记录文件: ' + this.record.recordPath + '（当前 ' + this.record.currentLength +
+      ' 字符，上限 ' + formatCharLimit(this.record.limit) + '；超限会被拒绝，先压缩旧内容再整份写入）');
+    lines.push('- 工作笔记文件: ' + this.notes.notesPath + '（长期知识库，上限 ' + formatCharLimit(this.notes.limit) +
       ' 字符，当前 ' + (notesLength ?? this.notes.currentLength) + ' 字符）');
+    if (this.session.subSession) {
+      lines.push('- 子会话边界：工作记录归你自己（' + this.record.recordPath +
+        '）；工作笔记与父会话共享且**只读**（' + this.notes.notesPath +
+        '），update_work_notes / append_work_notes 会被拒绝——长期结论写进工作记录，并在正文里说明希望主会话记入笔记的内容。');
+      lines.push('- 全局技巧库在子会话里**只读**：global_tips 只能 list 查看、use 记频次，add / remove 会被拒绝。');
+      lines.push('- 不要再发布子会话（只允许一层）；需要并行请回报主会话。进度会自动回传主会话，你不用主动汇报。');
+    }
     const tipStats = this.tips.stats();
     lines.push(s.globalTipsEnabled
       ? '- 全局技巧库: 已启用（跨会话共享，' + tipStats.count + ' 条 / ' + tipStats.chars + '/' + tipStats.max +
@@ -579,6 +715,15 @@ export class ToolExecutor {
       lines.push('- 工具场景: ' + scene.label + '（' + scene.id + '）——本次请求已按该场景注入工具指引，并按场景增强了工具描述。任务性质变了就调用 set_scene 切换，别用本场景的套路硬凑。');
     } else {
       lines.push('- 工具场景: 通用（未注入任何场景指引）。若这次任务明显属于程序开发 / 科研 / 对话 / 游戏操作 / PPT 处理 / 网络安全维护，先调用 set_scene 切过去，能拿到该场景的工具链提示。');
+    }
+    if (!this.session.subSession) {
+      const sceneSpec = getScene(sceneCfg.toolScene);
+      if (sceneSpec.subSessions) {
+        lines.push('- 子会话：本场景可用 spawn_sub_session 派发**并行**子任务（异步返回，不必等待；进度会自动回传）。适合相互独立的部分；发布时把「' +
+          (sceneSpec.subSessionBrief || '统一要求') + '」这类一致性要求写进 prompt。');
+      } else {
+        lines.push('- 子会话：本场景（' + sceneSpec.label + '）不要用 spawn_sub_session——这类任务依赖单线连续的上下文与状态，拆开会让风格与状态走样。');
+      }
     }
     if (s.gameSavePath) lines.push('- 用户提供的存档路径提示: ' + s.gameSavePath);
 
@@ -613,11 +758,17 @@ export class ToolExecutor {
     lines.push(grants.length > 0
       ? '- 本会话额外可写目录（用户已授权）: ' + grants.join('、')
       : '- 本会话没有额外可写目录。若确实需要修改工作空间外的文件，先调用 request_write_access 申请一次（用户确认后本会话有效），不要直接尝试写入。');
+    if (this.inheritedGrantedPaths.length > 0) {
+      lines.push('- 其中继承自父会话的可写目录（父会话已获授权，直接可用，不要再申请）: ' + this.inheritedGrantedPaths.join('、'));
+    }
     if (s.strictReadMode) {
       const rg = this.readGrantedPaths;
       lines.push('- 读取申请（严格模式）已开启：读取工作空间外的路径（read_file / list_directory / find_files / search_files / view_image）前先调用 request_read_access 申请，用户确认后本会话有效。本会话已授权可读: ' +
         (rg.length > 0 ? rg.join('、') : '（暂无）') +
         '。注意 exec_command 以当前用户身份执行，本模式不拦截 shell 的读取。');
+      if (this.inheritedReadPaths.length > 0) {
+        lines.push('- 其中继承自父会话的可读目录（父会话已获授权，直接可用，不要再申请）: ' + this.inheritedReadPaths.join('、'));
+      }
     }
     if (s.pluginsEnabled) {
       // 只有开启插件时才多这一段：关闭时提示词与没有插件功能时逐字一致。
@@ -751,7 +902,11 @@ export class ToolExecutor {
         case 'rename_session': return this.renameSessionTool(args);
         case 'search_sessions': return this.searchSessionsTool(args);
         case 'global_tips': return this.globalTipsTool(args);
+        case 'spawn_sub_session': return this.spawnSubSessionTool(args);
+        case 'sub_session_status': return this.subSessionStatusTool(args);
         case 'set_scene': return this.setSceneTool(args);
+        case 'office_doc': return this.officeDocTool(args);
+        case 'office_todo': return this.officeTodoTool(args);
         // 兼容旧会话历史里的工具名
         case 'update_game_record': return this.updateRecord(args);
         case 'read_game_record': return this.readRecord();
@@ -1300,7 +1455,7 @@ export class ToolExecutor {
     const content = asString(args.content) ?? '';
     if (!content.trim()) return err('content 为空。请提供完整的 Markdown 内容（整份替换）。');
     this.record.replace(content);
-    return ok('工作记录已整份更新（' + content.length + ' 字符），旧内容已被完全替换。', '工作记录已更新');
+    return ok('工作记录已整份更新（' + this.record.currentLength + ' 字符，上限 ' + formatCharLimit(this.record.limit) + '），旧内容已被完全替换。', '工作记录已更新');
   }
 
   private readRecord(): ToolResult {
@@ -1308,11 +1463,14 @@ export class ToolExecutor {
   }
 
   private updateNotes(args: Record<string, unknown>): ToolResult {
+    if (this.session.sharedNotes) {
+      return err('子会话不能修改工作笔记：它与父会话共享且只读。请把长期结论写进自己的工作记录（update_work_record），或写进正文回报主会话，由主会话汇总入库。');
+    }
     const content = asString(args.content) ?? '';
     if (!content.trim()) return err('content 为空。请提供完整的 Markdown 笔记（整份替换）。');
     try {
       this.notes.replace(content);
-      return ok('工作笔记已整份更新（' + this.notes.currentLength + '/' + NOTES_MAX_CHARS +
+      return ok('工作笔记已整份更新（' + this.notes.currentLength + '/' + formatCharLimit(this.notes.limit) +
         ' 字符），旧内容已被完全替换。', '工作笔记已更新');
     } catch (e) {
       return err(e instanceof Error ? e.message : String(e));
@@ -1320,13 +1478,16 @@ export class ToolExecutor {
   }
 
   private appendNotes(args: Record<string, unknown>): ToolResult {
+    if (this.session.sharedNotes) {
+      return err('子会话不能追加工作笔记：它与父会话共享且只读。请把新知识写进自己的工作记录（update_work_record），并在正文里说明希望主会话记入笔记的内容。');
+    }
     const content = asString(args.content) ?? '';
     if (!content.trim()) return err('content 为空。请提供要追加的 Markdown 文本。');
     try {
       this.notes.append(content);
       const len = this.notes.currentLength;
-      return ok('已追加到工作笔记（当前 ' + len + '/' + NOTES_MAX_CHARS + ' 字符，剩余 ' +
-        (NOTES_MAX_CHARS - len) + '）。', '工作笔记已追加');
+      return ok('已追加到工作笔记（当前 ' + len + '/' + formatCharLimit(this.notes.limit) + ' 字符' +
+        (this.notes.limit > 0 ? '，剩余 ' + (this.notes.limit - len) : '，未设上限') + '）。', '工作笔记已追加');
     } catch (e) {
       return err(e instanceof Error ? e.message : String(e));
     }
@@ -1402,7 +1563,7 @@ export class ToolExecutor {
 
   private readNotes(): ToolResult {
     const md = this.notes.read();
-    return ok('当前工作笔记（' + md.length + '/' + NOTES_MAX_CHARS + ' 字符）：\n' + md, '读取工作笔记');
+    return ok('当前工作笔记（' + md.length + '/' + formatCharLimit(this.notes.limit) + ' 字符）：\n' + md, '读取工作笔记');
   }
 
   // ------------------------------------------------------------ OpenClaw 对齐工具
@@ -1437,9 +1598,99 @@ export class ToolExecutor {
     return ok('已切换到工具场景「' + next.label + '」（' + next.id + '）：下一轮请求起按该场景注入工具指引，并按场景增强工具描述。\n' + next.tagline, '工具场景 → ' + next.label);
   }
 
+  /** 办公协同：共享文档（office/docs 下的 Markdown，可直接打开与转交）。 */
+  private officeDocTool(args: Record<string, unknown>): ToolResult {
+    const action = (asString(args.action) || '').trim().toLowerCase();
+    const store = new OfficeStore(this.settings.workspacePath);
+    const kindRaw = (asString(args.kind) || '').trim().toLowerCase();
+    const kind: DocKind | undefined = isDocKind(kindRaw) ? kindRaw : undefined;
+    if (kindRaw && !kind) return err('kind 只能是 ' + DOC_KINDS.join(' / ') + '（留空则写普通文档）。');
+    try {
+      if (!action || action === 'list') {
+        const docs = store.listDocs();
+        if (docs.length === 0) {
+          return ok('office/docs 还没有文档（目录：' + store.docsDir +
+            '）。用 office_doc {action:"write", name:"2026-11-21-周会纪要", kind:"meeting"} 生成一篇带骨架的初稿。', '暂无办公文档');
+        }
+        const lines: string[] = ['office/docs（' + docs.length + ' 篇，按更新时间倒序）:'];
+        for (const d of docs) {
+          lines.push('- ' + d.name + (d.title ? ' ｜ ' + d.title : '') + '（' + d.bytes + ' 字节，' + d.updatedAt + '）');
+        }
+        return ok(lines.join('\n'), '办公文档 · ' + docs.length + ' 篇');
+      }
+      if (action === 'read') {
+        const r = store.readDoc(args.name, asInt(args.max_chars, 20000));
+        const tail = r.truncated
+          ? '\n\n[已截断] 本次只返回前 ' + r.text.length + ' 字符；需要更多请调大 max_chars，或用 read_file 按 offset 分段读。'
+          : '';
+        return ok('文档 ' + r.name + '（' + r.file + '，共 ' + r.bytes + ' 字节）:\n' + r.text + tail, '打开文档 · ' + r.name);
+      }
+      if (action === 'write') {
+        const r = store.writeDoc(args.name, kind, asString(args.content), asBool(args.overwrite, false));
+        return ok((r.created ? '已创建文档 ' : '已覆盖文档 ') + r.name + '（' + r.file + '，' + r.bytes + ' 字节' +
+          (r.created ? '' : '；原件已留底在 office/docs/.history') + '）。',
+        (r.created ? '新建文档 · ' : '更新文档 · ') + r.name);
+      }
+      if (action === 'append') {
+        const r = store.appendDoc(args.name, asString(args.content) ?? '', kind);
+        return ok((r.created ? '已创建并写入 ' : '已追加到 ') + r.name + '（' + r.file + '，' + r.bytes + ' 字节）。',
+          '追加文档 · ' + r.name);
+      }
+      return err('action 只能是 list / read / write / append。');
+    } catch (e) {
+      if (e instanceof OfficeError) return err(e.message);
+      return err('办公文档操作失败: ' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  /** 办公协同：待办看板（office/todos.json）。 */
+  private officeTodoTool(args: Record<string, unknown>): ToolResult {
+    const action = (asString(args.action) || '').trim().toLowerCase();
+    const store = new OfficeStore(this.settings.workspacePath);
+    try {
+      if (!action || action === 'list') {
+        const items = store.listTodos();
+        return ok('待办清单（' + store.todosFile + '）\n' + formatTodoList(items, todayText()), '待办 · ' + items.length + ' 条');
+      }
+      if (action === 'add') {
+        const it = store.addTodo({
+          title: asString(args.title),
+          owner: asString(args.owner),
+          due: asString(args.due),
+          status: asString(args.status),
+          note: asString(args.note),
+        });
+        return ok('已添加待办 [' + it.id + '] ' + it.title + '（' + (it.owner || '负责人未定') + ' · ' +
+          (it.due ? '截止 ' + it.due : '截止未定') + ' · ' + todoStatusLabel(it.status) + '）', '新增待办 [' + it.id + ']');
+      }
+      if (action === 'update') {
+        const it = store.updateTodo(asString(args.id) ?? '', {
+          title: asString(args.title),
+          owner: asString(args.owner),
+          due: asString(args.due),
+          status: asString(args.status),
+          note: asString(args.note),
+        });
+        return ok('已更新待办 [' + it.id + '] ' + it.title + '：' + (it.owner || '负责人未定') + ' · ' +
+          (it.due ? '截止 ' + it.due : '截止未定') + ' · ' + todoStatusLabel(it.status), '更新待办 [' + it.id + ']');
+      }
+      if (action === 'remove') {
+        const it = store.removeTodo(asString(args.id) ?? '');
+        return ok('已删除待办 [' + it.id + '] ' + it.title + '。', '删除待办 [' + it.id + ']');
+      }
+      return err('action 只能是 list / add / update / remove。');
+    } catch (e) {
+      if (e instanceof OfficeError) return err(e.message);
+      return err('待办操作失败: ' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
   private globalTipsTool(args: Record<string, unknown>): ToolResult {
     const action = (asString(args.action) || 'list').trim().toLowerCase();
     const stats = this.tips.stats();
+    if (this.session.subSession && (action === 'add' || action === 'remove')) {
+      return err('子会话对全局技巧库只读：只能 list 查看、use 记频次。请把要沉淀的技巧写进自己的工作记录，回报主会话由它决定是否入库。');
+    }
 
     if (action === 'add') {
       const text = asString(args.text) ?? '';
@@ -1500,6 +1751,47 @@ export class ToolExecutor {
     }
 
     return err('未知 action: ' + action + '。可用 add / use / list / remove。');
+  }
+
+  /** 发布子会话：主会话派发独立子任务，立刻返回、不等待子会话完成。 */
+  private spawnSubSessionTool(args: Record<string, unknown>): ToolResult {
+    if (this.session.subSession) {
+      return err('子会话不能再发布子会话（只允许一层）：请把需要并行的部分写清楚回报给主会话，由主会话统一派发。');
+    }
+    if (!this.subSessionSpawner) return err('当前环境不支持子会话（未注册 spawn_sub_session 能力）。');
+    const prompt = (asString(args.prompt) ?? '').trim();
+    if (!prompt) return err('prompt 不能为空：请写清交付物、范围边界、验收标准与要沿用的风格口径。');
+    const sceneCfg = this.sceneFor(this.session.id);
+    const spec = getScene(sceneCfg.toolScene);
+    if (!spec.subSessions) {
+      return err('场景「' + spec.label + '」不使用子会话：这类任务依赖单线连续的上下文与状态（对话/操作连续性），拆开会让风格与状态走样。请直接在本会话完成。');
+    }
+    const title = cleanSessionTitle(asString(args.title) ?? '') || '子任务';
+    const r = this.subSessionSpawner(this.session.id, { title, prompt });
+    if (!r.ok) return err(r.error || '发布子会话失败。');
+    const styleNote = spec.subSessionBrief ? '\n统一要求（已随任务同步给子会话）：' + spec.subSessionBrief : '';
+    return ok(
+      '已发布子会话「' + (r.title || title) + '」（' + (r.sessionId || '') + '，场景 ' +
+        getScene(r.scene || sceneCfg.toolScene).label + '）。它在后台独立执行，你不必等待：继续做自己的部分，' +
+        '它的里程碑进度会以 system 项实时回传；需要汇总时调用 sub_session_status。' + styleNote,
+      '子会话 ' + (r.title || title),
+    );
+  }
+
+  /** 查询子会话进度（只读汇总，便于主会话收口）。 */
+  private subSessionStatusTool(args: Record<string, unknown>): ToolResult {
+    if (!this.subSessionLister) return err('当前环境不支持查询子会话进度（未注册 lister）。');
+    const list = this.subSessionLister(this.session.id);
+    if (list.length === 0) return ok('当前会话没有子会话。', '无子会话');
+    const only = (asString(args.session_id) || '').trim();
+    const rows = only ? list.filter((x) => x.id === only) : list;
+    if (rows.length === 0) {
+      return err('未找到子会话 ' + only + '（当前可用：' + list.map((x) => x.id).join('、') + '）。');
+    }
+    const lines = rows.map((x) =>
+      '- ' + x.id + '「' + x.title + '」' + (x.running ? '运行中' : '已停止') + '｜' + x.status +
+      '｜第 ' + x.turn + ' 轮' + (x.lastText ? '｜最近：' + x.lastText : ''));
+    return ok('子会话进度：\n' + lines.join('\n'), '子会话 ' + rows.length + ' 个');
   }
 
   private runningJobCount(): number {
@@ -2068,8 +2360,8 @@ export class ToolExecutor {
   private async getEnvironment(): Promise<ToolResult> {
     const lines: string[] = [];
     lines.push('工作空间: ' + this.settings.workspacePath);
-    lines.push('工作记录: ' + this.record.recordPath);
-    lines.push('工作笔记: ' + this.notes.notesPath + '（' + this.notes.currentLength + '/' + NOTES_MAX_CHARS + ' 字符）');
+    lines.push('工作记录: ' + this.record.recordPath + '（' + this.record.currentLength + '/' + formatCharLimit(this.record.limit) + ' 字符）');
+    lines.push('工作笔记: ' + this.notes.notesPath + '（' + this.notes.currentLength + '/' + formatCharLimit(this.notes.limit) + ' 字符）');
     lines.push('存档提示路径: ' + (this.settings.gameSavePath || '(未设置)'));
     lines.push('运行平台: ' + process.platform + ' · 原生桥接: ' + (this.native.available ? '可用' : '不可用'));
     lines.push('目标窗口: ' + (this.targetInfo
@@ -2195,10 +2487,10 @@ export function buildToolCatalog(): ToolSpec[] {
       content: S('完整的新 Markdown 内容（整份替换旧文件）'),
     }, ['content']),
     tool('read_work_record', '读取当前工作记录 Markdown。', {}),
-    tool('update_work_notes', '整份覆盖更新长期工作笔记 Markdown。笔记保存跨任务稳定知识（环境约定、命令、项目结构、坑与解法），不是逐轮流水；上限 100000 字符，超限会被拒绝。', {
+    tool('update_work_notes', '整份覆盖更新长期工作笔记 Markdown。笔记保存跨任务稳定知识（环境约定、命令、项目结构、坑与解法），不是逐轮流水；超过设置里的「工作笔记字数上限」会被拒绝（上限设为 0 表示不限）。', {
       content: S('完整的新笔记 Markdown（整份替换旧文件）'),
     }, ['content']),
-    tool('append_work_notes', '向长期工作笔记追加新知识。适合记录刚确认的环境约定、可用命令、坑与解法；上限 100000 字符，超限时先整理压缩。', {
+    tool('append_work_notes', '向长期工作笔记追加新知识。适合记录刚确认的环境约定、可用命令、坑与解法；超过设置里的「工作笔记字数上限」时先整理压缩（上限设为 0 表示不限）。', {
       content: S('要追加的 Markdown 片段'),
     }, ['content']),
     tool('read_work_notes', '读取当前长期工作笔记 Markdown 与已用字符数。', {}),
@@ -2217,6 +2509,13 @@ export function buildToolCatalog(): ToolSpec[] {
       ids: { type: 'array', items: { type: 'string' }, description: 'use 时批量传入的条目 id 列表' },
       times: I('use 时累加的频次，默认 1'),
     }, ['action']),
+    tool('spawn_sub_session', '发布一个**异步子会话**执行并行的子任务：立刻返回，不必等待它完成，你可以继续做自己的部分；子会话的进度会以 system 项实时回传，需要汇总时用 sub_session_status。子会话有独立工作记录，工作笔记与父会话共享且只读，全局技巧库只能 list/use。只允许一层（子会话不能再发布子会话）；游戏操作与对话场景不支持子会话。', {
+      title: S('子任务名称（6~16 字），会显示在左侧会话列表的二级子项里'),
+      prompt: S('子任务的完整说明：交付物、范围边界、验收标准、必须沿用的风格/口径'),
+    }, ['prompt']),
+    tool('sub_session_status', '查询当前会话的子会话进度（运行中/已停止、状态、轮次、最近一条输出）。只读，不改变子会话状态。', {
+      session_id: S('可选：只看某个子会话，留空则列出全部'),
+    }),
     tool('set_scene', '切换工具场景：不同场景注入不同的工具用法指引（推荐工具链 / 操作要点 / 常见失效），并按场景增强工具描述。任务性质变化时调用一次即可；不传 scene 时返回当前场景与可选值。', {
       scene: { type: 'string', enum: SCENES.map((x) => x.id), description: '场景 id（' + SCENES.map((x) => x.id + '=' + x.label).join('、') + '）' },
     }),
@@ -2287,6 +2586,23 @@ export function buildToolCatalog(): ToolSpec[] {
       path: S('需要读取的目录或文件绝对路径'),
       reason: S('为什么需要读这个路径（给用户看的一句话）'),
     }, ['path']),
+    tool('office_doc', '办公协同：共享文档（工作空间 office/docs 下的 Markdown，可直接打开与转交）。action=list 列文档 / read 读正文 / write 新建或覆盖（可按模板生成骨架） / append 追加。覆盖已有文档必须显式 overwrite=true，原件会先留底到 office/docs/.history。', {
+      action: { type: 'string', enum: ['list', 'read', 'write', 'append'], description: 'list 列文档 / read 读正文 / write 新建或覆盖 / append 追加' },
+      name: S('文档名（不含扩展名），如 2026-11-21-周会纪要'),
+      kind: { type: 'string', enum: [...DOC_KINDS], description: '模板：meeting 会议纪要 / weekly 周报 / mail 邮件草稿 / todo 清单 / general 普通文档' },
+      content: S('正文（Markdown）；write 时留空则按 kind 生成带骨架的模板'),
+      overwrite: B('覆盖已有文档时必须为 true（默认 false，已存在会报错）'),
+      max_chars: I('read 时最多返回字符数，默认 20000'),
+    }, ['action']),
+    tool('office_todo', '办公协同：待办看板（工作空间 office/todos.json）。action=list 查看（按状态分组、单列逾期） / add 新增 / update 改负责人与截止时间与状态 / remove 删除。', {
+      action: { type: 'string', enum: ['list', 'add', 'update', 'remove'], description: 'list 列表 / add 新增 / update 修改 / remove 删除' },
+      id: S('待办编号（list 输出里的 [t1] 这类标记），update / remove 必填'),
+      title: S('事项（add 必填）'),
+      owner: S('负责人（可空表示未定）'),
+      due: S('截止日期 YYYY-MM-DD（可空表示未定）'),
+      status: { type: 'string', enum: [...TODO_STATUSES], description: 'todo 待开始 / doing 进行中 / blocked 阻塞 / done 已完成' },
+      note: S('备注（可空）'),
+    }, ['action']),
   ];
 }
 /** 审计卡片上展示参数用：任何序列化失败都不抛。 */

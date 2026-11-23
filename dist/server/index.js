@@ -1,9 +1,11 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dataDirPath, getSettings, updateSettings, resolveModelSettings } from './settings.js';
-import { defaultWorkspace } from './paths.js';
+import { dataDirPath, getSettings, updateSettings, setPasswordHash, resolveModelSettings } from './settings.js';
+import { AuthSessions, LoginThrottle, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, hashPassword, verifyPassword } from './auth.js';
+import { defaultWorkspace, normalizePath } from './paths.js';
 import { AgentRunner } from './agent.js';
 import { ToolExecutor } from './tools.js';
 import { PluginRegistry, PluginSwitchStore } from './plugins.js';
@@ -11,7 +13,6 @@ import { NativeBridge } from './native.js';
 import { SessionStore, deriveTitleFromPrompt, isDefaultTitle } from './sessions.js';
 import { GlobalTipsStore } from './tips.js';
 import { getImage } from './imagestore.js';
-import { NOTES_MAX_CHARS } from '../shared/prompt.js';
 import { testConnections } from './llm.js';
 import { splitInputTokens } from '../shared/pricing.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -85,6 +86,10 @@ tools.setSceneApplier((sessionId, scene) => {
     broadcast({ type: 'scene', sessionId, scene: next });
     return next.toolScene;
 });
+// 子会话：主会话用 spawn_sub_session 派发异步子任务（子会话执行器里 spawn 能力被禁用，只允许一层）。
+// spawnSubSession / subSessionProgress 是函数声明，注册时还未执行，闭包内调用即可。
+tools.setSubSessionSpawner((parentId, req) => spawnSubSession(parentId, req));
+tools.setSubSessionLister((id) => subSessionProgress(id));
 // 插件系统：清单 + 子进程，与核心完全隔离（见 server/plugins.ts 顶部说明）
 const pluginSwitches = new PluginSwitchStore(path.join(dataDirPath(), 'plugins_state.json'));
 pluginSwitches.load();
@@ -98,7 +103,6 @@ catch {
 }
 const clients = new Set();
 const runners = new Map();
-let activeRun = null;
 let lastSessionId = '';
 // ---------------------------------------------------------------- 事件
 function broadcast(event) {
@@ -214,31 +218,129 @@ function saveGrants(sessionId, list) {
     }
     broadcast({ type: 'grants', sessionId, grants: list });
 }
-/** 模型申请工作空间外目录时：在时间线里放一张确认卡片，等用户点“允许/拒绝”。 */
-tools.setAccessBroker({
-    ask: (target, reason, kind) => new Promise((resolve) => {
-        const sessionId = ensureSession(lastSessionId || undefined);
-        const runner = getRunner(sessionId);
-        const verb = kind === 'read' ? '读取' : '写入';
-        const item = runner.timeline.add('access', '申请' + verb + '：' + target, {
-            accessPath: target,
-            accessReason: reason,
-            accessKind: kind,
-            accessStatus: 'pending',
-            accessRequestId: '',
-        });
-        item.accessRequestId = item.id;
-        const timer = setTimeout(() => {
-            pendingAccess.delete(item.id);
-            const patch = { accessStatus: 'denied', text: verb + '授权申请已超时（5 分钟未确认）' };
-            runner.timeline.update(item.id, patch);
-            broadcast({ type: 'item_update', sessionId, id: item.id, patch });
-            resolve(false);
-        }, 5 * 60_000);
-        pendingAccess.set(item.id, { sessionId, path: target, kind, resolve, timer });
-        broadcast({ type: 'item_add', sessionId, item });
-    }),
-});
+/** 授权继承的最大祖先链深度（防环、防异常深的会话树）。 */
+const MAX_GRANT_CHAIN = 8;
+/**
+ * 会话祖先链（从自己到根）。
+ * 子会话的读/写授权用「解析时合并」继承父会话已批准的目录，而不是把父会话的授权复制成
+ * 子会话自己的 grants 文件——这样父会话批准/撤销后立即对所有子孙会话生效，也不会留下
+ * 「父会话已撤销、子会话还留着」的过期副本。
+ */
+function sessionLineage(sessionId) {
+    const chain = [];
+    let cur = sessions.get(sessionId) ?? null;
+    while (cur && chain.length < MAX_GRANT_CHAIN) {
+        chain.push(cur);
+        cur = cur.parentId ? sessions.get(cur.parentId) ?? null : null;
+    }
+    return chain;
+}
+/** 合并多份路径列表（大小写不敏感去重，保留首次出现的写法）。 */
+function mergePaths(lists) {
+    const out = [];
+    for (const list of lists) {
+        for (const p of list) {
+            if (!p)
+                continue;
+            if (!out.some((x) => x.toLowerCase() === p.toLowerCase()))
+                out.push(p);
+        }
+    }
+    return out;
+}
+/**
+ * 生效授权：自己 + 祖先链上所有会话的并集。
+ * `inherited*` 是「自己没直接批准、来自祖先」的那部分（只有子会话才可能非空）。
+ */
+function grantScope(sessionId) {
+    const chain = sessionLineage(sessionId);
+    const ownWritable = grantsFor(sessionId);
+    const ownReadable = readGrantsFor(sessionId);
+    const ancestorWritable = chain.slice(1).map((m) => grantsFor(m.id));
+    const ancestorReadable = chain.slice(1).map((m) => readGrantsFor(m.id));
+    const notOwn = (list, own) => list.filter((p) => !own.some((x) => x.toLowerCase() === p.toLowerCase()));
+    const isSub = chain.length > 1;
+    return {
+        writable: mergePaths([ownWritable, ...ancestorWritable]),
+        readable: mergePaths([ownReadable, ...ancestorReadable]),
+        ownWritable,
+        ownReadable,
+        inheritedWritable: isSub ? notOwn(mergePaths(ancestorWritable), ownWritable) : [],
+        inheritedReadable: isSub ? notOwn(mergePaths(ancestorReadable), ownReadable) : [],
+    };
+}
+/** 把生效授权（含继承自父会话的部分）同步给某个会话的执行器。 */
+function applyGrantsToExecutor(sessionId, ex) {
+    const scope = grantScope(sessionId);
+    ex.setGrants(scope.writable);
+    ex.setReadGrants(scope.readable);
+    ex.setInheritedGrants(scope.inheritedWritable, scope.inheritedReadable);
+}
+/** 某会话的全部子孙会话 id（含更深层，最多 MAX_GRANT_CHAIN 轮）。 */
+function descendantsOf(sessionId) {
+    const out = [];
+    const queue = [sessionId];
+    let guard = 0;
+    while (queue.length > 0 && guard < 500) {
+        guard++;
+        const cur = queue.shift();
+        let kids = [];
+        try {
+            kids = sessions.childrenOf(cur);
+        }
+        catch {
+            kids = [];
+        }
+        for (const k of kids) {
+            if (k.id === sessionId || out.includes(k.id))
+                continue;
+            out.push(k.id);
+            queue.push(k.id);
+        }
+    }
+    return out;
+}
+/** 授权变化后刷新执行器：本会话 + 全部子孙会话（父会话刚批准的目录立刻对已在跑的子孙生效）。 */
+function refreshGrants(sessionId) {
+    for (const id of [sessionId, ...descendantsOf(sessionId)]) {
+        const ex = executors.get(id);
+        if (ex)
+            applyGrantsToExecutor(id, ex);
+    }
+}
+/**
+ * 模型申请工作空间外目录时：在时间线里放一张确认卡片，等用户点“允许/拒绝”。
+ * bound 给子会话用：卡片必须落在它自己的时间线里，不能借用「最近活跃会话」。
+ */
+function makeAccessBroker(bound) {
+    return {
+        ask: (target, reason, kind) => new Promise((resolve) => {
+            const sessionId = bound || ensureSession(lastSessionId || undefined);
+            const runner = getRunner(sessionId);
+            const verb = kind === 'read' ? '读取' : '写入';
+            const item = runner.timeline.add('access', '申请' + verb + '：' + target, {
+                accessPath: target,
+                accessReason: reason,
+                accessKind: kind,
+                accessStatus: 'pending',
+                accessRequestId: '',
+            });
+            item.accessRequestId = item.id;
+            const timer = setTimeout(() => {
+                pendingAccess.delete(item.id);
+                const patch = { accessStatus: 'denied', text: verb + '授权申请已超时（5 分钟未确认）' };
+                runner.timeline.update(item.id, patch);
+                broadcast({ type: 'item_update', sessionId, id: item.id, patch });
+                resolve(false);
+            }, 5 * 60_000);
+            pendingAccess.set(item.id, { sessionId, path: target, kind, resolve, timer });
+            broadcast({ type: 'item_add', sessionId, item });
+        }),
+    };
+}
+/** 主会话（全局执行器）的目录授权代理。 */
+const accessBroker = makeAccessBroker();
+tools.setAccessBroker(accessBroker);
 // ---------------------------------------------------------------- 插件调用审计
 /** 待确认的插件调用：key = 时间线卡片 id */
 const pendingPluginAudits = new Map();
@@ -290,57 +392,232 @@ function pluginState() {
  * 插件调用审计：每次执行前都在时间线上放一张卡片，写明插件用途、工具、参数与将执行的命令，
  * 等用户点「允许本次 / 本会话允许 / 拒绝」。没有界面或出错时一律拒绝——审计不可绕过。
  */
-tools.setPluginAuditor((req) => new Promise((resolve) => {
-    try {
-        const sessionId = ensureSession(lastSessionId || undefined);
-        const allowed = sessionPluginAllow.get(sessionId);
-        if (allowed && allowed.has(req.pluginId)) {
+/** 插件调用审计代理；bound 给子会话用（卡片落它自己的时间线）。 */
+function makePluginAuditor(bound) {
+    return (req) => new Promise((resolve) => {
+        try {
+            const sessionId = bound || ensureSession(lastSessionId || undefined);
+            const allowed = sessionPluginAllow.get(sessionId);
+            if (allowed && allowed.has(req.pluginId)) {
+                logPluginAudit({
+                    sessionId, pluginId: req.pluginId, pluginName: req.pluginName, tool: req.tool,
+                    args: req.argsJson, command: req.command, decision: 'session-allow',
+                });
+                resolve(true);
+                return;
+            }
+            const runner = getRunner(sessionId);
+            const item = runner.timeline.add('access', '插件调用审计：' + req.pluginName + ' / ' + req.tool, {
+                accessKind: 'plugin',
+                accessStatus: 'pending',
+                accessRequestId: '',
+                accessReason: req.purpose,
+                pluginId: req.pluginId,
+                pluginName: req.pluginName,
+                pluginVersion: req.version,
+                pluginPurpose: req.purpose,
+                pluginTool: req.tool,
+                pluginCommand: req.command,
+                pluginArgs: req.argsJson,
+                pluginDir: req.dir,
+            });
+            item.accessRequestId = item.id;
             logPluginAudit({
                 sessionId, pluginId: req.pluginId, pluginName: req.pluginName, tool: req.tool,
-                args: req.argsJson, command: req.command, decision: 'session-allow',
+                args: req.argsJson, command: req.command, decision: 'ask',
             });
-            resolve(true);
-            return;
+            const timer = setTimeout(() => {
+                pendingPluginAudits.delete(item.id);
+                const patch = {
+                    accessStatus: 'denied',
+                    text: '插件调用审计超时（2 分钟未确认），已拒绝执行：' + req.pluginName + ' / ' + req.tool,
+                };
+                runner.timeline.update(item.id, patch);
+                broadcast({ type: 'item_update', sessionId, id: item.id, patch });
+                logPluginAudit({ sessionId, pluginId: req.pluginId, tool: req.tool, decision: 'timeout' });
+                resolve(false);
+            }, 2 * 60_000);
+            pendingPluginAudits.set(item.id, { sessionId, pluginId: req.pluginId, tool: req.tool, resolve, timer });
+            broadcast({ type: 'item_add', sessionId, item });
         }
-        const runner = getRunner(sessionId);
-        const item = runner.timeline.add('access', '插件调用审计：' + req.pluginName + ' / ' + req.tool, {
-            accessKind: 'plugin',
-            accessStatus: 'pending',
-            accessRequestId: '',
-            accessReason: req.purpose,
-            pluginId: req.pluginId,
-            pluginName: req.pluginName,
-            pluginVersion: req.version,
-            pluginPurpose: req.purpose,
-            pluginTool: req.tool,
-            pluginCommand: req.command,
-            pluginArgs: req.argsJson,
-            pluginDir: req.dir,
-        });
-        item.accessRequestId = item.id;
-        logPluginAudit({
-            sessionId, pluginId: req.pluginId, pluginName: req.pluginName, tool: req.tool,
-            args: req.argsJson, command: req.command, decision: 'ask',
-        });
-        const timer = setTimeout(() => {
-            pendingPluginAudits.delete(item.id);
-            const patch = {
-                accessStatus: 'denied',
-                text: '插件调用审计超时（2 分钟未确认），已拒绝执行：' + req.pluginName + ' / ' + req.tool,
-            };
-            runner.timeline.update(item.id, patch);
-            broadcast({ type: 'item_update', sessionId, id: item.id, patch });
-            logPluginAudit({ sessionId, pluginId: req.pluginId, tool: req.tool, decision: 'timeout' });
+        catch {
+            // 审计链路自身异常：保守拒绝，绝不静默放行
             resolve(false);
-        }, 2 * 60_000);
-        pendingPluginAudits.set(item.id, { sessionId, pluginId: req.pluginId, tool: req.tool, resolve, timer });
-        broadcast({ type: 'item_add', sessionId, item });
+        }
+    });
+}
+tools.setPluginAuditor(makePluginAuditor());
+// ---------------------------------------------------------------- 会话执行器
+/**
+ * 每个会话一个独立执行器：`bindSession` 是「最近绑定」语义，多会话（含父子）并发运行会串
+ * 工作记录 / 笔记 / 授权白名单 / 场景。服务级 `tools` 只服务 REST 侧不绑定会话的调用
+ * （目标窗口查询、备份仓库统计、设置同步），也是各执行器共享目标窗口与备份仓库的宿主。
+ */
+const executors = new Map();
+/** 会话执行器接线：与全局执行器同一套能力，broker / 审计 / 改名 / 场景都绑定到该会话。 */
+function wireSessionExecutor(sessionId) {
+    const ex = new ToolExecutor(getSettings(), native, tips);
+    ex.shareDesktopState(tools); // 同一台桌面、同一个备份仓库：各会话看到的目标窗口与备份列表一致
+    ex.setAccessBroker(makeAccessBroker(sessionId));
+    ex.setPluginRegistry(pluginRegistry);
+    ex.setPluginAuditor(makePluginAuditor(sessionId));
+    ex.setSessionRenamer((id, title) => {
+        const meta = sessions.rename(id, title);
+        if (!meta)
+            return null;
+        broadcastSessions();
+        return meta.title;
+    });
+    ex.setSessionSearcher((query, opts) => sessions.search(query, opts));
+    ex.setSceneResolver((id) => sessions.sceneOf(id));
+    ex.setSceneApplier((id, scene) => {
+        const next = sessions.setScene(id, { toolScene: scene });
+        if (!next)
+            return '';
+        broadcastSessions();
+        broadcast({ type: 'scene', sessionId: id, scene: next });
+        return next.toolScene;
+    });
+    if (sessions.isSubSession(sessionId)) {
+        ex.setSubSessionSpawner(null); // 只允许一层：子会话不能再发布子会话
+    }
+    else {
+        ex.setSubSessionSpawner((parentId, req) => spawnSubSession(parentId, req));
+    }
+    ex.setSubSessionLister((id) => subSessionProgress(id));
+    executors.set(sessionId, ex);
+    applyGrantsToExecutor(sessionId, ex); // 生效授权（含继承自父会话的部分）
+    return ex;
+}
+/** 取某会话的执行器（不存在就按该会话接线创建）。 */
+function sessionExecutor(sessionId) {
+    return executors.get(sessionId) ?? wireSessionExecutor(sessionId);
+}
+/** 最近一条 assistant 文本的摘要（进度回传用）。 */
+function lastAssistantText(items) {
+    for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        if (!it || it.kind !== 'assistant')
+            continue;
+        const text = String(it.text || '').replace(/\s+/g, ' ').trim();
+        if (!text)
+            continue;
+        return text.length > 80 ? text.slice(0, 80) + '…' : text;
+    }
+    return '';
+}
+/** 子会话进度快照（sub_session_status 的汇总来源）。 */
+function subSessionProgress(parentId) {
+    let metas = [];
+    try {
+        metas = sessions.childrenOf(parentId);
     }
     catch {
-        // 审计链路自身异常：保守拒绝，绝不静默放行
-        resolve(false);
+        metas = [];
     }
-}));
+    const out = [];
+    for (const meta of metas) {
+        const runner = runners.get(meta.id);
+        let items = [];
+        let turn = 0;
+        try {
+            items = runner ? runner.timeline.items : sessions.loadTimeline(meta.id);
+            turn = runner ? runner.currentTurn : sessions.loadRuntime(meta.id).turn;
+        }
+        catch {
+            items = [];
+            turn = 0;
+        }
+        out.push({
+            id: meta.id,
+            title: meta.title,
+            running: !!runner?.isRunning,
+            status: runner ? runner.currentStatus : '空闲',
+            turn,
+            lastText: lastAssistantText(items),
+        });
+    }
+    return out;
+}
+/**
+ * 把子会话的进度回传给主会话：只回传里程碑（轮次推进 / 结束 / 出错），
+ * 以 system 项进主会话时间线，同时注入下一轮请求的上下文——主会话不必轮询。
+ */
+function relayChildProgress(childId, text) {
+    const meta = sessions.get(childId);
+    if (!meta || !meta.parentId)
+        return;
+    const line = '【子会话「' + meta.title + '」】' + text;
+    try {
+        getRunner(meta.parentId).injectSystemNote(line);
+    }
+    catch {
+        /* 回传失败不影响子会话本身 */
+    }
+}
+/** 每个子会话最近回传到的轮次（-1 = 结束已回传），用于去重。 */
+const childRelayMark = new Map();
+/** 子会话状态变化时按里程碑回传父会话（同一轮只回传一次，结束时只回传一次）。 */
+function relayStateToParent(sessionId, event) {
+    if (event.type !== 'state')
+        return;
+    const meta = sessions.get(sessionId);
+    if (!meta || !meta.parentId)
+        return;
+    const st = event.status;
+    const prev = childRelayMark.get(sessionId);
+    if (!st.running) {
+        if (prev === -1)
+            return;
+        childRelayMark.set(sessionId, -1);
+        let tail = '';
+        try {
+            tail = lastAssistantText(getRunner(sessionId).timeline.items);
+        }
+        catch {
+            tail = '';
+        }
+        // 不用再前置「已」：收尾态文案本身已是「已完成 / 已停止 / 连续错误，已停止」这类完成时，
+        // 早期写成 '已' + st.status 会渲染出「已已完成」。
+        relayChildProgress(sessionId, (st.status || '已停止') + '（共 ' + st.turn + ' 轮）' + (tail ? '。最近输出：' + tail : ''));
+        return;
+    }
+    if (!st.turn || prev === st.turn)
+        return;
+    childRelayMark.set(sessionId, st.turn);
+    relayChildProgress(sessionId, '第 ' + st.turn + ' 轮进行中（' + st.status + '）');
+}
+/** 主会话发布子会话：建会话 + 独立执行器 + 异步启动，立刻返回，不等待子会话结果。 */
+function spawnSubSession(parentId, req) {
+    const parent = sessions.get(parentId);
+    if (!parent)
+        return { ok: false, error: '父会话不存在。' };
+    if (parent.parentId)
+        return { ok: false, error: '子会话不能再发布子会话（只允许一层）。' };
+    const prompt = (req.prompt || '').trim();
+    if (!prompt)
+        return { ok: false, error: 'prompt 不能为空。' };
+    const meta = sessions.create(req.title, parentId);
+    // 子会话的读/写授权由 grantScope() 「解析时合并」父会话链得到：这里只把关好执行器，
+    // 不往子会话里复制父会话的授权（父会话批准/撤销后要立即对所有子孙生效）。
+    sessionExecutor(meta.id);
+    const childRunner = getRunner(meta.id);
+    const scene = sessions.sceneOf(meta.id);
+    broadcastSessions();
+    void childRunner
+        .start(prompt, {
+        title: meta.title,
+        recordPath: sessions.recordPath(meta.id),
+        notesPath: sessions.notesPath(meta.id),
+        sharedNotes: true,
+        subSession: true,
+    })
+        .catch((e) => {
+        relayChildProgress(meta.id, '启动失败：' + (e instanceof Error ? e.message : String(e)));
+    })
+        .finally(() => broadcastSessions());
+    return { ok: true, sessionId: meta.id, title: meta.title, scene: scene.toolScene };
+}
 function schedulePersist(sessionId, snapshot) {
     const existing = persistTimers.get(sessionId);
     if (existing)
@@ -364,14 +641,19 @@ function getRunner(sessionId) {
         return existing;
     const meta = sessions.get(sessionId);
     const runtime = sessions.loadRuntime(sessionId);
+    // 每个会话一个独立执行器：多会话（含父子）并发运行时不能共用「最近绑定」的那一个
+    const executor = sessionExecutor(sessionId);
     const runner = new AgentRunner({
         sessionId,
         getSettings,
-        tools,
+        // 会话级模型：每轮取一次，切模型只影响后续轮次
+        getModelId: () => sessions.modelOf(sessionId).modelId,
+        tools: executor,
         emit: (event) => {
             broadcast(event);
             if (event.type === 'state')
                 broadcastSessions();
+            relayStateToParent(sessionId, event);
         },
         onPersist: (snapshot) => schedulePersist(sessionId, snapshot),
     }, {
@@ -405,12 +687,18 @@ function currentState(sessionId) {
         : null;
     const record = sessionRecord(id);
     const notes = sessionNotes(id);
+    // 授权按会话下发：含从父会话继承来的目录（只有子会话才可能非空）
+    const scope = grantScope(id);
     const tipsSummary = tips.stats();
     const backupStats = tools.backups.stats();
     return {
         session: { id, title: meta.title },
-        grants: grantsFor(id),
-        readGrants: readGrantsFor(id),
+        grants: scope.writable,
+        readGrants: scope.readable,
+        grantsOwn: scope.ownWritable,
+        readGrantsOwn: scope.ownReadable,
+        grantsInherited: scope.inheritedWritable,
+        readGrantsInherited: scope.inheritedReadable,
         sessions: sessions.infos(runningIds()),
         settings: publicSettings(s),
         status: (() => {
@@ -432,11 +720,13 @@ function currentState(sessionId) {
             };
         })(),
         scene: sessions.sceneOf(id),
+        model: sessions.modelOf(id),
         target,
         record,
         notes,
         notesLength: notes.length,
-        notesMax: NOTES_MAX_CHARS,
+        notesMax: s.notesMaxChars,
+        recordMax: s.recordMaxChars,
         tips: { count: tipsSummary.count, chars: tipsSummary.chars, max: tipsSummary.max },
         backups: {
             count: backupStats.count,
@@ -456,7 +746,7 @@ function currentState(sessionId) {
     };
 }
 function publicSettings(s) {
-    const { apiKey, cloudTtsApiKey, modelProfiles, ...rest } = s;
+    const { apiKey, cloudTtsApiKey, modelProfiles, passwordHash, ...rest } = s;
     return {
         ...rest,
         // 多模型：逐个剔掉密钥，只留「已保存」标记；其余字段（含逐项覆盖项）原样透传，
@@ -467,6 +757,7 @@ function publicSettings(s) {
         })),
         hasApiKey: !!apiKey.trim(),
         hasCloudTtsApiKey: !!cloudTtsApiKey.trim(),
+        hasPassword: !!passwordHash,
     };
 }
 function json(res, status, body) {
@@ -562,13 +853,36 @@ function serveFile(req, res, file) {
     stream.pipe(res);
     return true;
 }
-function authorized(req) {
-    if (!TOKEN)
+/** 匿名可访问的接口：登录页自身要用（只需知道有没有设密码、现在是否已登录）。 */
+const AUTH_OPEN_PATHS = new Set(['/api/auth/state', '/api/auth/login']);
+/** 密码登录后的会话令牌仓库（落 <DATA_DIR>/auth_sessions.json，只存 sha256）。 */
+const authSessions = new AuthSessions(path.join(dataDirPath(), 'auth_sessions.json'));
+/** 登录失败节流（纯内存，重启即清）。 */
+const loginThrottle = new LoginThrottle();
+/** 取请求携带的令牌：Authorization: Bearer 优先，其次 ?token=（EventSource / <img> 无法带 header）。 */
+function requestToken(req, url) {
+    const header = (req.headers.authorization || '').trim();
+    if (/^bearer\s+/i.test(header))
+        return header.replace(/^bearer\s+/i, '').trim();
+    return (url.searchParams.get('token') || '').trim();
+}
+/** 登录节流的来源键：本机场景按连接对端地址即可。 */
+function clientKey(req) {
+    return (req.socket && req.socket.remoteAddress) || 'local';
+}
+function authorized(req, url) {
+    const token = requestToken(req, url);
+    const passwordSet = !!getSettings().passwordHash;
+    // 1) 环境变量令牌（CONTINUOUS_AGENT_TOKEN）始终有效，向后兼容
+    if (TOKEN && token === TOKEN)
         return true;
-    const url = new URL(req.url || '/', 'http://localhost');
-    if (url.searchParams.get('token') === TOKEN)
+    // 2) 密码登录换来的会话令牌
+    if (authSessions.check(token))
         return true;
-    return (req.headers.authorization || '') === 'Bearer ' + TOKEN;
+    // 3) 既没设环境令牌也没设密码 = 自动登录
+    if (!TOKEN && !passwordSet)
+        return true;
+    return false;
 }
 const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://localhost');
@@ -582,8 +896,8 @@ const server = http.createServer(async (req, res) => {
         res.end();
         return;
     }
-    if (pathname.startsWith('/api/') && !authorized(req)) {
-        json(res, 401, { error: '未授权：缺少 token' });
+    if (pathname.startsWith('/api/') && !AUTH_OPEN_PATHS.has(pathname) && !authorized(req, url)) {
+        json(res, 401, { error: '需要登录：请先输入访问密码', needLogin: true });
         return;
     }
     try {
@@ -611,6 +925,117 @@ const server = http.createServer(async (req, res) => {
             if (serveFile(req, res, path.join(publicDir, rel)))
                 return;
             res.writeHead(404).end('not found');
+            return;
+        }
+        // ---- 状态与事件 ----
+        // ---- 访问密码（登录）----
+        if (req.method === 'GET' && pathname === '/api/auth/state') {
+            json(res, 200, {
+                passwordSet: !!getSettings().passwordHash,
+                authenticated: authorized(req, url),
+                envToken: !!TOKEN,
+                minLength: PASSWORD_MIN_LENGTH,
+                sessions: authSessions.count(),
+            });
+            return;
+        }
+        if (req.method === 'POST' && pathname === '/api/auth/login') {
+            const key = clientKey(req);
+            if (!loginThrottle.allow(key)) {
+                const wait = loginThrottle.retryAfterSeconds(key);
+                json(res, 429, { error: '尝试次数过多，请 ' + wait + ' 秒后再试', retryAfter: wait });
+                return;
+            }
+            const body = await readBody(req, 8 * 1024);
+            const password = typeof body?.password === 'string' ? body.password.slice(0, PASSWORD_MAX_LENGTH) : '';
+            const stored = getSettings().passwordHash;
+            if (stored && !verifyPassword(password, stored)) {
+                loginThrottle.fail(key);
+                json(res, 401, { error: '密码不正确' });
+                return;
+            }
+            loginThrottle.reset(key);
+            const token = authSessions.issue();
+            json(res, 200, { ok: true, token, passwordSet: !!stored });
+            return;
+        }
+        if (req.method === 'POST' && pathname === '/api/auth/logout') {
+            authSessions.revoke(requestToken(req, url));
+            json(res, 200, { ok: true });
+            return;
+        }
+        // 设置/修改/取消访问密码：只此一个入口（哈希在服务端算，通用设置接口不接受 passwordHash）
+        if (req.method === 'POST' && pathname === '/api/auth/password') {
+            const body = await readBody(req, 8 * 1024);
+            const stored = getSettings().passwordHash;
+            const current = typeof body?.current === 'string' ? body.current.slice(0, PASSWORD_MAX_LENGTH) : '';
+            if (stored && !verifyPassword(current, stored)) {
+                json(res, 403, { error: '当前密码不正确' });
+                return;
+            }
+            const next = typeof body?.password === 'string' ? body.password : '';
+            if (next && (next.length < PASSWORD_MIN_LENGTH || next.length > PASSWORD_MAX_LENGTH)) {
+                json(res, 400, { error: '密码长度需为 ' + PASSWORD_MIN_LENGTH + '~' + PASSWORD_MAX_LENGTH + ' 位' });
+                return;
+            }
+            setPasswordHash(next ? hashPassword(next) : '');
+            // 密码变更后作废全部旧令牌，并给当前客户端重新发一枚（避免把自己踢下线）
+            authSessions.revokeAll();
+            const token = authSessions.issue();
+            json(res, 200, { ok: true, passwordSet: !!next, token });
+            return;
+        }
+        // ---- 目录浏览（初始化向导选工作空间）----
+        if (req.method === 'GET' && pathname === '/api/fs/list') {
+            const raw = (url.searchParams.get('path') || '').trim();
+            // 无参时以「当前设置的工作空间」作为浏览起点与「默认工作空间」快捷入口：
+            // 用户改过工作空间后，向导里的「使用默认」应当回到自己配置的目录，而不是被重置成程序内置目录。
+            const workspaceRoot = (getSettings().workspacePath || '').trim() || defaultWorkspace();
+            let target = '';
+            try {
+                target = raw ? normalizePath(raw) : workspaceRoot;
+            }
+            catch {
+                json(res, 400, { error: '路径无法解析：' + raw });
+                return;
+            }
+            let isDir = false;
+            try {
+                isDir = fs.statSync(target).isDirectory();
+            }
+            catch {
+                /* 不存在：仍然回上级与常用位置，前端可提示 */
+            }
+            let dirs = [];
+            let error = '';
+            if (isDir) {
+                try {
+                    dirs = fs.readdirSync(target, { withFileTypes: true })
+                        .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+                        .map((d) => ({ name: d.name, path: path.join(target, d.name) }))
+                        .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
+                        .slice(0, 300);
+                }
+                catch (err) {
+                    error = '无法读取目录：' + (err instanceof Error ? err.message : String(err));
+                }
+            }
+            else if (raw) {
+                error = '目录不存在或不可访问：' + target;
+            }
+            const parent = path.dirname(target);
+            json(res, 200, {
+                path: target,
+                exists: isDir,
+                parent: parent && parent !== target ? parent : '',
+                dirs,
+                error,
+                shortcuts: [
+                    { label: '默认工作空间', path: workspaceRoot },
+                    { label: '主目录', path: os.homedir() },
+                    { label: '文档', path: path.join(os.homedir(), 'Documents') },
+                ],
+            });
             return;
         }
         // ---- 状态与事件 ----
@@ -731,8 +1156,14 @@ const server = http.createServer(async (req, res) => {
             persistTimers.get(id) && clearTimeout(persistTimers.get(id));
             persistTimers.delete(id);
             sessions.remove(id);
-            if (activeRun?.sessionId === id)
-                activeRun = null;
+            const droppedExec = executors.get(id);
+            executors.delete(id);
+            try {
+                droppedExec?.dispose(); // 会话没了：连带终止它名下的后台命令
+            }
+            catch {
+                /* ignore */
+            }
             if (lastSessionId === id)
                 lastSessionId = '';
             broadcastSessions();
@@ -754,8 +1185,12 @@ const server = http.createServer(async (req, res) => {
         // ---- 设置 ----
         if (req.method === 'POST' && pathname === '/api/settings') {
             const body = await readBody(req);
+            const workspaceBefore = getSettings().workspacePath;
             const next = updateSettings(body && typeof body === 'object' ? body : {});
             tools.updateSettings(next);
+            // 每个会话执行器各持一份设置副本：一并同步，否则并发会话里的开关/单价不生效
+            for (const ex of executors.values())
+                ex.updateSettings(next);
             // 插件总开关/超时可能刚被改过：重扫一次清单（失败也不影响设置保存）
             try {
                 pluginRegistry.reload();
@@ -772,14 +1207,92 @@ const server = http.createServer(async (req, res) => {
                     /* ignore */
                 }
             }
+            // 工作空间换了：执行器的记录/笔记路径是 bindSession 时按旧工作空间固化的，
+            // 不重绑会让记录服务判「路径不在工作空间内」，读写工作记录/笔记直接失败。
+            if (next.workspacePath !== workspaceBefore) {
+                const rebind = (target, sid) => {
+                    const meta = sessions.get(sid);
+                    if (!meta)
+                        return;
+                    target.bindSession({
+                        id: sid,
+                        title: meta.title,
+                        recordPath: sessions.recordPath(sid),
+                        notesPath: sessions.notesPath(sid),
+                    });
+                };
+                for (const [sid, ex] of Array.from(executors)) {
+                    // 子会话的笔记共享父会话（sharedNotes），重绑会破坏该语义，跳过
+                    if (ex.isSubSession)
+                        continue;
+                    rebind(ex, sid);
+                }
+                if (tools.sessionId)
+                    rebind(tools, tools.sessionId);
+            }
             json(res, 200, { ok: true, state: currentState() });
             return;
         }
+        // ---- 快速添加模型（初始化向导第 4 步：填完即用，不必进设置逐项添加）----
+        if (req.method === 'POST' && pathname === '/api/models/quick') {
+            const body = await readBody(req, 16 * 1024);
+            const raw = body && typeof body === 'object' ? body : {};
+            const pick = (key) => (typeof raw[key] === 'string' ? raw[key].trim() : '');
+            const model = pick('model');
+            const apiBaseUrl = pick('apiBaseUrl');
+            const apiKey = pick('apiKey');
+            const name = pick('name') || model;
+            if (!model) {
+                json(res, 400, { error: '请填写模型名' });
+                return;
+            }
+            const current = getSettings();
+            // 同一模型名 + 同一 API 地址视为同一个模型：复用该行（补密钥/改名），不重复添加
+            const exist = current.modelProfiles.find((m) => m.model === model && (m.apiBaseUrl || current.apiBaseUrl) === (apiBaseUrl || current.apiBaseUrl));
+            const id = exist ? exist.id : 'm' + Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36);
+            const rows = exist
+                ? current.modelProfiles.map((m) => (m.id === id ? { ...m, name, apiKey: apiKey || m.apiKey } : m))
+                : [...current.modelProfiles, { id, name, apiBaseUrl, model, apiKey }];
+            const next = updateSettings({ modelProfiles: rows, activeModelId: id });
+            tools.updateSettings(next);
+            for (const ex of executors.values())
+                ex.updateSettings(next);
+            json(res, 200, {
+                ok: true,
+                id,
+                reused: !!exist,
+                message: (exist ? '已更新模型 ' : '已添加模型 ') + name + ' 并设为当前。',
+                state: currentState(),
+            });
+            return;
+        }
         // ---- 切换模型（对话框里的下拉）----
+        // 带 sessionId = 只改该会话的模型（多对话各记各的）；不带 = 改全局默认模型。
         if (req.method === 'POST' && pathname === '/api/model/select') {
             const body = await readBody(req);
-            const id = body && typeof body === 'object' ? body.id : '';
-            const next = updateSettings({ activeModelId: typeof id === 'string' ? id : '' });
+            const raw = body && typeof body === 'object' ? body : {};
+            const id = typeof raw.id === 'string' ? raw.id : '';
+            const wantedSession = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '';
+            if (wantedSession) {
+                const model = sessions.setModel(wantedSession, id);
+                if (!model) {
+                    json(res, 404, { error: '会话不存在' });
+                    return;
+                }
+                const active = resolveModelSettings({ ...getSettings(), activeModelId: model.modelId });
+                broadcast({ type: 'model', sessionId: wantedSession, model });
+                json(res, 200, {
+                    ok: true,
+                    sessionId: wantedSession,
+                    modelId: model.modelId,
+                    inherited: model.inherited,
+                    // 实际生效的模型名（id 无效时会回落为默认模型，界面据此纠正下拉框）
+                    model: active.model,
+                    state: currentState(wantedSession),
+                });
+                return;
+            }
+            const next = updateSettings({ activeModelId: id });
             tools.updateSettings(next);
             const active = resolveModelSettings(next);
             json(res, 200, {
@@ -840,44 +1353,50 @@ const server = http.createServer(async (req, res) => {
                 json(res, 400, { error: '请输入任务描述' });
                 return;
             }
-            if (activeRun && activeRun.runner.isRunning) {
+            // 多会话：不再限制「只允许一个会话托管窗口」，只需注意同一会话重复提交时注入而不是重开
+            const runner = getRunner(sessionId);
+            const attachments = parseAttachments(body?.attachments);
+            if (runner.isRunning) {
                 // 同一个会话正在跑：不拒绝，把这条消息插进正在跑的循环，下一轮请求生效
-                if (activeRun.sessionId === sessionId) {
-                    const injected = activeRun.runner.injectUserMessage(prompt, parseAttachments(body?.attachments));
-                    if (injected.ok) {
-                        json(res, 200, {
-                            ok: true,
-                            sessionId,
-                            injected: true,
-                            turn: activeRun.runner.currentTurn,
-                            state: currentState(sessionId),
-                        });
-                        return;
-                    }
+                const injected = runner.injectUserMessage(prompt, attachments);
+                if (injected.ok) {
+                    json(res, 200, {
+                        ok: true,
+                        sessionId,
+                        injected: true,
+                        turn: runner.currentTurn,
+                        state: currentState(sessionId),
+                    });
+                    return;
                 }
+                json(res, 400, { error: '无法插入消息（该会话可能已结束，请重新提交）' });
+                return;
+            }
+            // 并发上限：多个会话可以同时跑，但要有上限，否则会同时争用同一目标窗口 / 同一批文件
+            const running = runningIds();
+            const limit = Math.max(1, getSettings().maxConcurrentRuns);
+            if (running.size >= limit) {
                 json(res, 409, {
-                    error: activeRun.sessionId === sessionId
-                        ? '该会话正在运行中'
-                        : '另一个会话正在运行（同一时间只允许一个会话托管窗口），请先中断它',
-                    activeSessionId: activeRun.sessionId,
+                    error: '并发运行已达上限（' + limit + ' 个会话）：请等其中一个结束，或在设置里调高「并发运行上限」',
+                    running: [...running],
+                    maxConcurrentRuns: limit,
                 });
                 return;
             }
             const meta = sessions.get(sessionId) ?? sessions.ensureDefault();
-            const runner = getRunner(sessionId);
-            // 每次运行前把本会话的授权白名单同步给（共享的）工具执行器
-            tools.setGrants(grantsFor(sessionId));
-            tools.setReadGrants(readGrantsFor(sessionId));
-            activeRun = { sessionId, runner };
-            lastSessionId = sessionId;
+            const isSub = !!meta.parentId;
+            // 子会话并行运行：不占「最近活跃会话」、也不自动改名（名字由父会话给）
+            if (!isSub)
+                lastSessionId = sessionId;
             void runner.start(prompt, {
                 title: meta.title,
                 recordPath: sessions.recordPath(sessionId),
                 notesPath: sessions.notesPath(sessionId),
-            }, parseAttachments(body?.attachments)).finally(() => {
-                if (activeRun?.runner === runner)
-                    activeRun = null;
-                autoNameSession(sessionId, prompt);
+                sharedNotes: isSub,
+                subSession: isSub,
+            }, attachments).finally(() => {
+                if (!isSub)
+                    autoNameSession(sessionId, prompt);
                 broadcastSessions();
             });
             json(res, 200, { ok: true, sessionId });
@@ -908,6 +1427,7 @@ const server = http.createServer(async (req, res) => {
             const body = await readBody(req).catch(() => ({}));
             const sessionId = ensureSession(body?.sessionId);
             runners.get(sessionId)?.stop();
+            broadcastSessions(); // 侧栏的「运行中」标记要及时消失
             json(res, 200, { ok: true });
             return;
         }
@@ -949,12 +1469,12 @@ const server = http.createServer(async (req, res) => {
                     list.push(pending.path);
                 if (pending.kind === 'read') {
                     saveReadGrants(sessionId, list);
-                    tools.addReadGrant(pending.path);
                 }
                 else {
                     saveGrants(sessionId, list);
-                    tools.addGrant(pending.path);
                 }
+                // 只刷新「被批准的这个会话」及其子孙会话的执行器：其它会话不该拿到这次授权
+                refreshGrants(sessionId);
             }
             const patch = allow
                 ? { accessStatus: 'granted', text: '已授权' + verb + '：' + pending.path }
@@ -962,7 +1482,14 @@ const server = http.createServer(async (req, res) => {
             runner.timeline.update(requestId, patch);
             broadcast({ type: 'item_update', sessionId, id: requestId, patch });
             pending.resolve(allow);
-            json(res, 200, { ok: true, grants: grantsFor(sessionId), readGrants: readGrantsFor(sessionId) });
+            const scope = grantScope(sessionId);
+            json(res, 200, {
+                ok: true,
+                grants: scope.writable,
+                readGrants: scope.readable,
+                grantsInherited: scope.inheritedWritable,
+                readGrantsInherited: scope.inheritedReadable,
+            });
             return;
         }
         // ---- 插件 ----
@@ -1106,7 +1633,7 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET' && pathname === '/api/notes') {
             const id = ensureSession(url.searchParams.get('session') || undefined);
             const md = sessionNotes(id);
-            json(res, 200, { markdown: md, length: md.length, max: NOTES_MAX_CHARS, path: sessions.notesPath(id), sessionId: id });
+            json(res, 200, { markdown: md, length: md.length, max: getSettings().notesMaxChars, path: sessions.notesPath(id), sessionId: id });
             return;
         }
         json(res, 404, { error: 'not found' });
@@ -1174,6 +1701,15 @@ const shutdown = () => {
         }
     }
     tools.dispose();
+    for (const ex of executors.values()) {
+        try {
+            ex.dispose();
+        }
+        catch {
+            /* ignore */
+        }
+    }
+    executors.clear();
     native.stop();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 2000).unref();

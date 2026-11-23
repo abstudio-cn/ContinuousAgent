@@ -236,6 +236,20 @@ export class AgentRunner {
         this.persist();
         return { ok: true };
     }
+    /**
+     * 外部事件（如子会话进度）注入给模型：只补充上下文，不打断当前轮，也不追加 user 气泡。
+     * 与 injectUserMessage 一样排队到轮次边界，因此在**下一轮请求**里生效。
+     */
+    injectSystemNote(text, options = {}) {
+        const note = typeof text === 'string' ? text.trim() : '';
+        if (!note)
+            return { ok: false, reason: 'empty' };
+        this.pendingInjected.push({ content: '【系统提示】' + note, images: null });
+        if (options.timeline !== false)
+            this.pushItem('system', note);
+        this.persist();
+        return { ok: true };
+    }
     /** 把排队中的插入消息并入历史（只在轮次边界调用，绝不拆散工具组）。返回并入条数。 */
     drainInjected() {
         if (this.pendingInjected.length === 0)
@@ -257,6 +271,8 @@ export class AgentRunner {
             title: binding.title,
             recordPath: binding.recordPath,
             notesPath: binding.notesPath,
+            sharedNotes: !!binding.sharedNotes,
+            subSession: !!binding.subSession,
         });
         const myRun = ++this.runSeq;
         this.controller = new AbortController();
@@ -335,9 +351,13 @@ export class AgentRunner {
                 this.setState(true, '运行中 · 第 ' + this.turn + ' 轮');
                 // 本轮是否属于任务首轮：其产出的消息要钉住，不被后续裁剪淘汰
                 const pinThisTurn = this.pinnedTurn > 0 && this.turn === this.pinnedTurn;
-                // 多模型：每轮重新解析「当前选中的模型配置」，所以在对话框里切换后下一轮即生效，
-                // 不会打断正在生成的这一轮。未启用多模型时原样返回全局设置。
-                const turnSettings = resolveModelSettings(this.deps.getSettings());
+                // 多模型：每轮重新解析「本会话选中的模型配置」，所以在对话框里切换后下一轮即生效，
+                // 不会打断正在生成的这一轮。会话未单独选择时回落全局默认模型。
+                const modelBaseSettings = this.deps.getSettings();
+                const turnSettings = resolveModelSettings({
+                    ...modelBaseSettings,
+                    activeModelId: this.deps.getModelId ? this.deps.getModelId() : modelBaseSettings.activeModelId,
+                });
                 let assistantText = '';
                 let reasoningText = '';
                 const calls = new Map();
@@ -387,6 +407,11 @@ export class AgentRunner {
                             this.cachedTokens += cached;
                             this.lastPromptTokens = ev.promptTokens;
                             this.setState(true, this.status);
+                        }
+                        else if (ev.type === 'notice') {
+                            // 服务端明确的「已自动降级」提示（如思考强度 max 不被接受 → 回退 high）：
+                            // 只进时间线给人看，不进模型历史。
+                            this.pushItem('system', ev.text);
                         }
                     }
                 }

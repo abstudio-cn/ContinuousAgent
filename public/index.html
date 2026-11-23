@@ -96,6 +96,7 @@
                 <option value="low">low</option>
                 <option value="medium">medium</option>
                 <option value="high">high</option>
+                <option value="max">max</option>
               </select>
             </label>
             <span id="sceneMode" class="scene-mode" title="工具场景：当前档位（点击打开设置）">场景 —</span>
@@ -148,6 +149,11 @@
     </div>
 
     <div id="toast" class="toast hidden"></div>
+
+    <!-- 访问密码登录遮罩（未登录时盖住整个界面） -->
+    <div id="loginGate" class="login-gate hidden"></div>
+    <!-- 初始化欢迎向导（首次启动 / 设置里重新打开） -->
+    <div id="onboardOverlay" class="overlay onboard-overlay hidden"></div>
   </div>
   <script type="module" src="/app/client/main.js"></script>
 </body>

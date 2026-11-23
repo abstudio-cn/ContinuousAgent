@@ -76,7 +76,7 @@ chmod +x start-linux.sh          # 首次使用给执行位
 | WPF 深色 UI / 三栏 | 单页 Web UI：时间线 + 记录/笔记侧栏 + 设置弹窗 |
 | `AgentRunner` 主循环 | `src/server/agent.ts`（同语义：轮次、工具调用、记录强制更新、自动续跑、历史裁剪、指数退避） |
 | `LlmClient` SSE 流式 | `src/server/llm.ts`（`reasoning_content`、tool_calls 增量、图片预算、阅后即焚、token 估算） |
-| `ToolExecutor` + `ToolCatalog` | `src/server/tools.ts`（45 个同名工具、同一套中文描述；另可按场景追加提示） |
+| `ToolExecutor` + `ToolCatalog` | `src/server/tools.ts`（49 个同名工具、同一套中文描述；另可按场景追加提示） |
 | `InputSimulator` / `ScreenCapture` / `WindowManager` / `OcrService` | `scripts/native-host.ps1` + `src/server/native.ts`（PowerShell 常驻进程，行协议 JSON） |
 | Windows DPAPI 存 Key | 只存服务端 `settings.json`，浏览器只见「已保存/未设置」 |
 | SAPI / 云端 TTS / sherpa-onnx | 浏览器 `speechSynthesis` + 云端 `/audio/speech` 代理 |
@@ -105,12 +105,13 @@ ContinuousAgent/
 │   │   ├── types.ts
 │   │   ├── prompt.ts            # STATIC_SYSTEM_PROMPT / 记录与笔记模板 / 完成标记
 │   │   ├── pricing.ts           # 输入两段拆分 + 用量计价 + 金额格式化
-│   │   └── scenes.ts            # 七档工具场景的提示词数据（纯数据 + 纯函数）
+│   │   └── scenes.ts            # 八档工具场景的提示词数据（纯数据 + 纯函数）
 │   ├── server/
 │   │   ├── index.ts             # HTTP + SSE + REST + 静态服务
 │   │   ├── agent.ts             # 主循环 + 时间线 + 提示词装配
 │   │   ├── llm.ts               # OpenAI 兼容流式客户端
-│   │   ├── tools.ts             # 45 个工具调度 + 清单 + 沙箱/授权
+│   │   ├── tools.ts             # 49 个工具调度 + 清单 + 沙箱/授权
+│   │   ├── office.ts            # 办公协同：共享文档 + 待办看板（工作空间 office/）
 │   │   ├── record.ts            # 工作记录 / 笔记服务（按会话路径）+ 开工规划提醒
 │   │   ├── history.ts           # 历史裁剪 + 工具调用配对修复（防 HTTP 400）
 │   │   ├── sessions.ts          # 会话元数据、时间线、历史、字数、历史检索、场景
@@ -126,7 +127,7 @@ ContinuousAgent/
 │       ├── main.ts              # 时间线渲染、设置面板、事件流、三栏拖拽
 │       ├── markdown.ts          # 轻量 Markdown（先转义再渲染）+ 流式增量渲染
 │       └── tts.ts               # 朗读队列
-├── scripts/                     # 原生宿主 + 34 个回归/基准脚本（见「测试」）
+├── scripts/                     # 原生宿主 + 38 个回归/基准脚本（见「测试」）
 │   └── native-host.ps1          # Win32 截图/键鼠/OCR 常驻宿主
 ├── examples/plugins/sys-info/   # 插件示例（拷到 <数据目录>/plugins/ 即可加载）
 └── tools/mock-model.mjs         # 本地 mock 模型（无 Key 时演示/测试）
@@ -136,7 +137,7 @@ ContinuousAgent/
 
 ## 工具清单
 
-共 **45 个**（`buildToolCatalog()` 可数）。旧名 `select_game_window`、`update_game_record` 等仍兼容。
+共 **49 个**（`buildToolCatalog()` 可数）。旧名 `select_game_window`、`update_game_record` 等仍兼容。
 
 | 分组 | 工具 |
 | --- | --- |
@@ -144,7 +145,8 @@ ContinuousAgent/
 | 键鼠 | `mouse_move`、`mouse_click`、`mouse_drag`、`scroll`、`key_press`、`key_down`、`key_up`、`type_text` |
 | 文件 | `read_file`、`list_directory`、`find_files`、`search_files`、`write_file`、`edit_file`、`apply_patch`、`delete_path`、`view_image` |
 | 命令与网络 | `exec_command`、`exec_output`、`exec_kill`、`web_fetch`、`launch_app`、`process_list`、`clipboard_read`、`clipboard_write` |
-| 记录 / 会话 / 设置 | `update_work_record`、`read_work_record`、`update_work_notes`、`append_work_notes`、`read_work_notes`、`rename_session`、`search_sessions`、`set_scene`、`global_tips`、`changed_backup`、`get_environment`、`wait` |
+| 记录 / 会话 / 设置 | `update_work_record`、`read_work_record`、`update_work_notes`、`append_work_notes`、`read_work_notes`、`rename_session`、`search_sessions`、`set_scene`、`global_tips`、`changed_backup`、`get_environment`、`wait`、`spawn_sub_session`、`sub_session_status` |
+| 办公协同 | `office_doc`、`office_todo` |
 | 权限申请 | `request_write_access`、`request_read_access` |
 
 - 坐标：目标窗口**客户区像素**，左上 (0,0)；截图只用于观察，可能等比缩放。
@@ -154,7 +156,7 @@ ContinuousAgent/
 - `exec_command` 支持 `background` / `wait_ms` 后台执行，配 `exec_output`（取**增量**输出）与 `exec_kill`（Windows 用 `taskkill /T /F`，POSIX 杀整个进程组）。Windows 上是 PowerShell，Linux/macOS 上是 `/bin/sh -lc`。
 - 会改文件的三个工具（`write_file` 覆盖 / `edit_file` / `apply_patch`）先把原文件备份到 `<工作空间>/changed_backup`，需要时用 `changed_backup {action:'restore', id}` 撤回。
 - 历史检索：`search_sessions`（必填 `query`，可选 `scope=chat|all`、`limit`）——跨会话翻过往对话，用来看「上次类似问题是怎么处理的」；只读，不改任何历史数据。
-- `set_scene`（`scene` 必填：`general`/`coding`/`research`/`chat`/`game`/`slides`/`security`）只改**当前会话**的工具场景；`global_tips`（`action=add|use|list|remove`）维护跨会话的工具技巧库。
+- `set_scene`（`scene` 必填：`general`/`coding`/`research`/`chat`/`game`/`slides`/`office`/`security`）只改**当前会话**的工具场景；`global_tips`（`action=add|use|list|remove`）维护跨会话的工具技巧库。
 
 ## 输入与热键
 
@@ -195,7 +197,7 @@ ContinuousAgent/
 | 工作空间（默认） | `Documents\ContinuousAgentWorkspace` |
 | 工作记录 / 笔记 | `<工作空间>\sessions\<会话ID>\work_state.md` / `work_notes.md`（按会话隔离，笔记上限 100000 字符） |
 | 会话列表与运行数据 | `%APPDATA%\ContinuousAgent\sessions\index.json`（会话标题与场景设置）、`<会话ID>/timeline.json`、`history.json`、`runtime.json` |
-| 目录授权 | `<工作空间>\sessions\<会话ID>\grants.json`（可写）、`read_grants.json`（只读） |
+| 目录授权 | `%APPDATA%\ContinuousAgent\sessions\<会话ID>\grants.json`（可写）、`read_grants.json`（只读）；子会话自动继承祖先链上的授权 |
 | 全局技巧库 | `%APPDATA%\ContinuousAgent\global_tips.json` |
 | 插件 | `%APPDATA%\ContinuousAgent\plugins\<插件id>\plugin.json`；开关 `plugins_state.json`；审计 `plugin_audit.jsonl`；卸载进 `plugins_trash\` |
 | 改动备份 | `<工作空间>\changed_backup\`（回滚用，任务结束时清本会话的条目） |
@@ -260,7 +262,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 
 `selftest.mjs` 会检查：原生桥可用、窗口选择、运行结束、无错误项、记录与笔记已更新、工具全部成功。
 
-### 回归脚本索引（`scripts/`，34 个）
+### 回归脚本索引（`scripts/`，39 个）
 
 | 脚本 | 覆盖 |
 | --- | --- |
@@ -278,7 +280,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 | `read-access-test.mjs` | 读权限严格模式与申请流程（70 项） |
 | `markdown-test.mjs` | Markdown 渲染 + 流式增量一致性（79 项） |
 | `pricing-test.mjs` | 计价与输入两段拆分（99 项） |
-| `scene-profile-test.mjs` | 七档工具场景 + 会话级存储（148 项） |
+| `scene-profile-test.mjs` | 八档工具场景 + 会话级存储（160 项） |
 | `prompt-order-test.mjs` | 提示词顺序（抓真实请求体，23 项） |
 | `plan-first-test.mjs` | 开工先规划提醒（53 项） |
 | `repeat-guard-test.mjs` | 重复调用熔断（68 项） |
@@ -297,6 +299,11 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 | `plugin-test.mjs` | 插件系统：清单校验、隔离执行、审计（127 项） |
 | `plugin-manage-test.mjs` | 插件开关与卸载（81 项） |
 | `session-test.mjs` | 会话隔离（A 跑一轮，B 不变） |
+| `office-test.mjs` | 办公协同工具：共享文档模板 / 待办看板 / 留底与逾期（86 项） |
+| `sub-session-test.mjs` | 子会话并行分工：场景白名单与真实循环（113 项） |
+| `session-multi-test.mjs` | 子会话读写权限继承 + 多会话并发与上限（60 项） |
+| `reasoning-passthrough-test.mjs` | 思考模式 `reasoning_content` 回传与窄口径回退（42 项） |
+| `limits-test.mjs` | 工作记录 / 笔记字数上限（设置项与拦截） |
 | `selftest.mjs` | 端到端（需运行中的服务 + 模型） |
 
 ---
@@ -328,7 +335,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 
 ### 工具（对齐 OpenClaw agent 能力）
 
-在原有 25 个桌面/文件工具之上补齐 10 个通用工具（当时合计 35 个；**当前共 45 个**，见前文「工具清单」）：
+在原有 25 个桌面/文件工具之上补齐 10 个通用工具（当时合计 35 个；**当前共 49 个**，见前文「工具清单」）：
 
 | 工具 | 用途 |
 | --- | --- |
@@ -361,6 +368,24 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 
 申请卡片 5 分钟未确认会自动失效；进程重启后残留的"待确认"卡片在页面上显示为已失效。
 
+**子会话继承授权**：子会话（主会话用 `spawn_sub_session` 派发的那个，或任何带 `parentId` 的会话）会自动获得父会话已批准的**可写目录**与**可读目录**，无需重新申请：
+
+- 解析方式：沿 `parentId` 祖先链**合并**（自身授权 + 各级祖先授权，去重），不做文件复制 —— 父会话批准或撤销后，子孙立刻跟着变；
+- 生效范围：写工具（`write_file / edit_file / apply_patch / delete_path`）与读权限严格模式（`read_file` 等）都按合并后的清单判定；
+- 提示词可见：运行上下文会列出「可写目录（其中继承自父会话的可写目录：…）」与「可读目录（其中继承自父会话的可读目录：…）」，模型知道哪些是继承来的；
+- 只读继承读、写继承写：继承来的**可写**目录同时也能读；继承来的**可读**目录不能写；
+- 界面：`/api/state` 的 `grants / readGrants` 是「生效清单」，`grantsInherited / readGrantsInherited` 单列继承部分；顶栏授权浮层把继承条目归到「（继承自父会话）」分组，标题区分可写/只读。
+
+### 多会话并发
+
+每个会话有独立的执行器（时间线、历史、工作记录/笔记、授权、场景、模型选择、重复调用熔断计数、后台任务表都按会话隔离），因此**多个会话可以同时运行**：
+
+- 目标窗口（`/api/window/select`）与改动备份仓库是**全局共享**的，多个会话会操作同一个目标窗口；
+- 并发上限 `maxConcurrentRuns`（设置 → 通用，默认 3，范围 1~16）：已达上限时新的 `start` 回 `409`，响应体带 `maxConcurrentRuns` 与正在运行的会话清单，便于判断是谁在占用;
+- 同会话运行中再 `start` 不会 409，而是把内容当作**插入消息**在下一轮并入（见「执行中插入对话」）；
+- 子会话与父会话可以同时跑：父会话派发子任务后不阻塞，两边各自推进；
+- 并发时注意避开「两个会话同时改同一批文件」——派子会话时把文件范围写进它的 prompt（提示词里也有这条要求）。
+
 ### 完成标记（让 agent 自己停止）
 
 持续托管模式默认会一直续跑（直到 `maxTurns`，默认 500）。现在模型可以在真正完工时主动收尾，或在「只有用户能定」的分叉上主动中断等答复：
@@ -382,9 +407,10 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 - 实现：`src/server/repeat-guard.ts`（`RepeatGuard` / `toolCallKey` / `normalizeToolArgs`，常量 `REPEAT_LIMIT = 10`、`REPEAT_WINDOW = 30`）；`src/server/agent.ts` 主循环在 `tools.execute()` **之前**判定，判定点与占位补齐的顺序不可调换。
 - 回归：`npm run build && node scripts/repeat-guard-test.mjs`（68 项：单元 / 产物接线 / 真实循环 e2e —— 10 次不中断、第 11 次熔断、熔断后同一会话仍能续跑）。
 
-### 更近的改动（2026-11-19 / 11-20）
+### 更近的改动（2026-11-19 / 11-20 / 11-21）
 
-- **工具场景（七档）**：通用 / 程序开发 / 科研 / 对话 / 游戏操作 / PPT 处理 / 网络安全维护。数据与纯函数在 `src/shared/scenes.ts`，每档含推荐工具链、操作要点、常见失效，并给对应工具描述追加【本场景】提示；场景块注入在「静态系统提示之后、历史之前」。入口三处：`set_scene` 工具、设置面板「工具场景」分区、输入框下方场景标签。
+- **工具场景（八档）**：通用 / 程序开发 / 科研 / 对话 / 游戏操作 / PPT 处理 / 办公协同 / 网络安全维护。数据与纯函数在 `src/shared/scenes.ts`，每档含推荐工具链、操作要点、常见失效，并给对应工具描述追加【本场景】提示；场景块注入在「静态系统提示之后、历史之前」。入口三处：`set_scene` 工具、设置面板「工具场景」分区、输入框下方场景标签。
+- **办公协同（第 8 档）与两个协同工具**：`set_scene('office')` 切档后，请求里多一块「共享文档 / 待办看板」的写法要点（先写结论、责任人到人、日期用绝对日期、会议纪要四段式），并给 `office_doc` / `office_todo` 追加本场景提示。工具落地：`office_doc`（`create|append|read|list|delete`，五类模板 `meeting`/`weekly`/`mail`/`todo`/`general`，落 `<工作空间>/office/docs/*.md`，覆盖已有文档必须显式 `overwrite=true` 且旧内容留底到 `docs/.history`）与 `office_todo`（`add|update|move|remove|list|summary`，落 `office/todos.json`，200 条上限、逾期按当天日期标记）。回归：`node scripts/office-test.mjs`（86 项）。
 - **场景按会话存**：落在 `sessions/index.json`（`toolScene` / `sceneGuideEnabled`）；新会话默认「通用」；老会话无字段时回落全局值并标 `inherited`；`POST /api/sessions/<id>/scene` 只改本会话。
 - **提示词按变更频率排序**：`[静态系统提示] → [工作笔记 + 场景] → [历史] → [工作记录 + 运行上下文 + 技巧库]`。原先动态块排在历史之后，历史每轮增长会把它们一路往后推，于是永远不可能是任何一次请求的前缀。
 - **`read_file` 大文件分页**：超窗口不再报错，改为截到 UTF-8 字符边界与行首并给出 `offset` 续读指引（单次上限 1 MB）。回归 `node scripts/read-file-large-test.mjs`（60 项）。
@@ -393,4 +419,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 - **输入框计量精简**：下方只显示「入 N · 出 N · 金额」，命中/未命中拆分保留在顶部用量与悬浮算式里；左侧多一个场景标签（点击直达设置）。
 - **内部提醒不渲染**：「提醒模型先规划任务」「已压缩较早的对话历史」仍写入时间线，但界面不显示（数据不改，只在渲染层过滤）。
 - **工作记录侧栏增强**：会话路径、清单进度胶囊（`x/y`）、字符数胶囊与底部进度线；笔记页的进度线表示容量占用（≥0.9 变黄）。
+- **提示词引导主动使用子会话**：`STATIC_SYSTEM_PROMPT` 新增「# 子会话（并行子代理）」一节，要求规划时先问「有没有互不依赖的部分可以并行」，并给出该主动派的四种时机（多个互不依赖子目标 / 探索性试验隔离 / 主线被长任务挡住 / 用户要求并行）、不该派的时机（串行依赖、需要同一份连续上下文或界面状态、一两步的小事、需用户拍板、同一文件禁止并行改）、派遣四要素（交付物 / 范围边界 / 验收标准 / 沿用风格，并行 2~3 个以内）、「派完不空等，靠 system 回传与 `sub_session_status` 汇总」以及「收口由主会话复验并写进工作记录」。同时说明只允许一层、子会话的工作笔记与技巧库只读，以及游戏操作/对话这类依赖单线连续状态的场景不派。
+- **子会话读写权限继承**：子会话沿 `parentId` 祖先链自动合并父会话的可写/可读授权（解析时合并，不做文件复制，批准与撤销即时对子孙生效）；运行上下文列出「其中继承自父会话的…目录」，`/api/state` 用 `grantsInherited` / `readGrantsInherited` 单列继承部分，顶栏授权浮层分组显示。
+- **多会话并发**：执行器按会话创建（时间线 / 历史 / 记录与笔记 / 授权 / 场景 / 模型 / 熔断计数 / 后台任务全部隔离），目标窗口与改动备份仓库全局共享；`maxConcurrentRuns`（默认 3，1~16）控制并发，超限回 `409` 并列出正在运行的会话；同会话运行中 `start` 仍走「插入消息」。回归：`node scripts/session-multi-test.mjs`（60 项）。
 - **其他能力**（详见对应回归）：改动前自动备份与回滚（`changed_backup`）、读权限严格模式（`request_read_access`）、后台命令、全局技巧库、插件系统（含单插件开关与卸载）、历史对话检索、执行中插入对话、价格统计与输入两段拆分、Markdown 渲染重写与流式增量、白天主题、顶栏品牌图标与授权悬停浮层。

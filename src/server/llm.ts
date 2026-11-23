@@ -7,6 +7,8 @@ export type LlmEvent =
   | { type: 'reasoning'; text: string }
   | { type: 'tool_call'; index: number; id?: string; name?: string; args?: string }
   | { type: 'usage'; promptTokens: number; completionTokens: number; cachedTokens: number | null }
+  // 给人看的提示（如「思考强度 max 不被接受，已回退 high」），调用方只进时间线，不进模型历史。
+  | { type: 'notice'; text: string }
   | { type: 'finished'; reason: string | null };
 
 export interface ToolSpec {
@@ -16,7 +18,7 @@ export interface ToolSpec {
 
 export class LlmError extends Error {}
 
-/** 单次请求最多携带多少条消息的截图。 */
+/** 单次请求最多携带多少条消息的截图。默认值；实际由设置 imageKeepLast 覆盖。 */
 const MAX_IMAGE_MESSAGES = 2;
 /** 单张图片原始字节上限（base64 后约 1.33 倍）。 */
 const MAX_IMAGE_BYTES = 250_000;
@@ -75,11 +77,16 @@ function imageBytes(images: string[] | null | undefined): number {
   return images.reduce((sum, b64) => sum + Math.floor((b64.length * 3) / 4), 0);
 }
 
-function selectImagesToKeep(messages: ChatMessage[], burnAfterRead: boolean): boolean[] {
+function selectImagesToKeep(
+  messages: ChatMessage[],
+  burnAfterRead: boolean,
+  keepLast: number = MAX_IMAGE_MESSAGES,
+): boolean[] {
   const keep = new Array<boolean>(messages.length).fill(false);
+  // keepLast <= 0 表示"不携带任何历史截图"：只发本轮新图（循环条件天然不成立）
   let total = 0;
   let kept = 0;
-  for (let i = messages.length - 1; i >= 0 && kept < MAX_IMAGE_MESSAGES; i--) {
+  for (let i = messages.length - 1; i >= 0 && kept < keepLast; i--) {
     const m = messages[i]!;
     if (!m.images || m.images.length === 0) continue;
     if (burnAfterRead && m.imageConsumed) continue;
@@ -103,6 +110,69 @@ function dataUrl(b64: string): string {
   return (isJpeg ? 'data:image/jpeg;base64,' : 'data:image/png;base64,') + b64;
 }
 
+/**
+ * 是否需要把历史 assistant 的 reasoning_content 回传给服务端。
+ *
+ * DeepSeek 思考模式强制要求回传（缺字段直接 400：The `reasoning_content` in the
+ * thinking mode must be passed back to the API.），但该字段是私有扩展，OpenAI 官方
+ * 等实现会把未知字段当错误拒绝。所以默认不发，只按服务商/模型名开启，
+ * 并在服务端明确拒绝该字段时自动去掉重试（见 streamChat 的 OPTIONAL 回退）。
+ */
+export function shouldSendReasoningContent(settings: ServerSettings): boolean {
+  const base = (settings.apiBaseUrl || '').toLowerCase();
+  const model = (settings.model || '').toLowerCase();
+  return /deepseek/.test(base) || /deepseek|reasoner/.test(model);
+}
+
+/**
+ * 历史里是否真的存在带 reasoning 的 assistant 消息。
+ *
+ * 这是「要不要回传」的事实依据：能拿到 reasoning_content 说明该端点确实按思考模式
+ * 工作过；反过来，OpenAI 官方等从不返回该字段的服务商永远不会命中，天然不会被
+ * 塞进未知字段。这样即便 base/model 名里没有 deepseek（自建代理转发到 DeepSeek），
+ * 也能自己判断出来，不必靠猜服务商名字。
+ */
+export function historyHasReasoning(messages: ChatMessage[]): boolean {
+  return messages.some(
+    (m) => m.role === 'assistant' && typeof m.reasoning === 'string' && m.reasoning.trim() !== '',
+  );
+}
+
+/**
+ * 记住哪些端点已明确拒绝过 reasoning_content（key = 归一化 base + model）。
+ * 回退后若不做记忆，下一轮又会因为「历史带 reasoning」而先发一次、再被拒、再重试，
+ * 每轮白花一次请求与一次往返延迟。
+ */
+const reasoningRejected = new Set<string>();
+
+/**
+ * 端点级「思考强度降级」记忆（key = 归一化 base + model）。
+ * - value='high'：该端点不接受 max 档，下次直接按 high 下发，不再白撞一次 4xx；
+ * - value='none'：该端点根本不认识 reasoning_effort，整段省略。
+ * 不做记忆的话，每轮请求都会先按用户设置发一次、被拒、再重试，白白多花一次往返。
+ */
+const effortFallback = new Map<string, string>();
+
+function reasoningKey(settings: ServerSettings): string {
+  return normalizeBase(settings.apiBaseUrl) + '|' + (settings.model || '').trim().toLowerCase();
+}
+
+/**
+ * 「思考强度不被服务商接受」类错误的文本判据。
+ *
+ * 必须同时命中「不支持类措辞」与「字段名（或取值 max）」，判据才会为真——
+ * 只看字段名会把「reasoning_effort 传错了但根源是配额/鉴权」的报错误判成
+ * 「档位不支持」而静默降档，等于把真问题藏起来。
+ */
+export function looksLikeEffortRejection(detail: string): boolean {
+  const text = detail || '';
+  const unsupported = /(unsupported|not supported|not permitted|invalid|unrecognized|unknown|unexpected|extra field|must be one of|supported values|allowed values|not valid|not allowed|out of range)/i;
+  if (!unsupported.test(text)) return false;
+  if (/reasoning[\s_-]*effort|thinking[\s_-]*effort/i.test(text)) return true;
+  // 少数网关只回「值不允许」，不提字段名：要求同时出现被引号包裹的取值本身。
+  return /['"`]max['"`]/i.test(text);
+}
+
 function buildContent(text: string, images: string[]): unknown[] {
   const parts: unknown[] = [];
   if (text.trim()) parts.push({ type: 'text', text });
@@ -121,10 +191,16 @@ function buildContent(text: string, images: string[]): unknown[] {
  * - assistant 的 tool_calls 必须无条件带上：图片分支不能把它吃掉，
  *   否则它后面的 tool 结果就成了孤儿（HTTP 400 的另一条来源）。
  */
-export function buildMessages(messages: ChatMessage[], includeImages = true, burnAfterRead = true): unknown[] {
+export function buildMessages(
+  messages: ChatMessage[],
+  includeImages = true,
+  burnAfterRead = true,
+  sendReasoning = false,
+  keepLast: number = MAX_IMAGE_MESSAGES,
+): unknown[] {
   const safe = sanitizeHistory(messages).messages;
   const keep = includeImages
-    ? selectImagesToKeep(safe, burnAfterRead)
+    ? selectImagesToKeep(safe, burnAfterRead, keepLast)
     : new Array<boolean>(safe.length).fill(false);
   const out: unknown[] = [];
   for (let i = 0; i < safe.length; i++) {
@@ -133,7 +209,10 @@ export function buildMessages(messages: ChatMessage[], includeImages = true, bur
     const keepImages = hasImages && keep[i];
     let text = m.role === 'system' ? truncateSystemText(m.content) : truncateText(m.content);
     if (hasImages && !keepImages) {
-      text = (text.trim() ? text + '\n' : '') + '[旧截图已省略：仅保留最近 ' + MAX_IMAGE_MESSAGES + ' 张以控制请求体]';
+      const note = keepLast > 0
+        ? '[旧截图已省略：仅保留最近 ' + keepLast + ' 张以控制请求体]'
+        : '[旧截图已省略：已设为不携带历史截图以控制请求体]';
+      text = (text.trim() ? text + '\n' : '') + note;
     }
 
     const o: Record<string, unknown> = { role: m.role };
@@ -153,6 +232,12 @@ export function buildMessages(messages: ChatMessage[], includeImages = true, bur
       o.content = buildContent(text, m.images!);
     } else {
       o.content = text;
+    }
+    // 思考模式回传：所有 assistant 出口（带 tool_calls / 带图 / 纯文本）统一在这里补，
+    // 避免「只在工具调用那条回传」导致普通 assistant 仍缺字段而继续 400。
+    if (sendReasoning && m.role === 'assistant') {
+      const prior = typeof m.reasoning === 'string' ? m.reasoning : '';
+      if (prior.trim()) o.reasoning_content = prior;
     }
     out.push(o);
   }
@@ -204,9 +289,16 @@ export async function* streamChat(
   tools: ToolSpec[],
   signal: AbortSignal,
 ): AsyncGenerator<LlmEvent> {
+  // 思考模式：DeepSeek reasoning 模型要求回传历史 reasoning_content，缺则 400。
+  // 判据两条并用：①按服务商/模型名识别 ②历史里确实收到过 reasoning_content
+  // （后者覆盖「base/model 名不含 deepseek、实际后端是 DeepSeek」的代理转发场景）。
+  // 端点明确拒绝过该字段后记入 reasoningRejected，不再每轮白试一次。
+  const reasoningId = reasoningKey(settings);
+  let sendReasoning = !reasoningRejected.has(reasoningId) &&
+    (shouldSendReasoningContent(settings) || historyHasReasoning(messages));
   const body: Record<string, unknown> = {
     model: settings.model,
-    messages: buildMessages(messages, true, settings.screenshotBurnAfterRead),
+    messages: buildMessages(messages, true, settings.screenshotBurnAfterRead, sendReasoning, settings.imageKeepLast),
     stream: true,
     max_tokens: Math.max(256, settings.maxOutputTokens),
     // 让服务端在流末尾补一块 usage：OpenAI / DeepSeek / llama.cpp 都支持。
@@ -220,9 +312,15 @@ export async function* streamChat(
   }
   if (settings.temperature > 0.001) body.temperature = Math.round(settings.temperature * 100) / 100;
   const effort = (settings.reasoningEffort || 'auto').trim().toLowerCase();
-  if (['minimal', 'low', 'medium', 'high'].includes(effort)) {
-    body.reasoning_effort = effort;
-    if (effort !== 'minimal') delete body.temperature;
+  // 端点级降级记忆：'high' = max 不被接受已降级；'none' = 该端点不认 reasoning_effort 字段
+  const effortDowngrade = effortFallback.get(reasoningId);
+  let effToSend = ['minimal', 'low', 'medium', 'high', 'max'].includes(effort) ? effort : '';
+  if (effToSend === 'max' && effortDowngrade === 'high') effToSend = 'high';
+  if (effToSend && effortDowngrade === 'none') effToSend = '';
+  // max 是非官方扩展档（部分服务商/新模型支持），与其它非 minimal 档一致：下发 reasoning_effort 后删掉 temperature
+  if (effToSend) {
+    body.reasoning_effort = effToSend;
+    if (effToSend !== 'minimal') delete body.temperature;
   }
   // 关闭模型思考（Qwen3 等本地模型）：思考 token 同样计入并逐字生成，
   // 在 10 tok/s 级本地模型上是最大的延迟来源（实测输出 154 → 14 tokens）。
@@ -235,7 +333,7 @@ export async function* streamChat(
     const tokens = estimateTokens(json);
     if (tokens > MAX_INPUT_TOKENS || bytes > MAX_PAYLOAD_BYTES) {
       // 超预算：丢弃全部截图重建，保证不撞上下文/请求体上限
-      payload.messages = buildMessages(messages, false);
+      payload.messages = buildMessages(messages, false, true, sendReasoning);
       const retry = JSON.stringify(payload);
       console.warn('[llm] 超出预算，已丢弃全部截图 bytes=' + Buffer.byteLength(retry, 'utf8') +
         ' estTokens≈' + estimateTokens(retry));
@@ -257,6 +355,8 @@ export async function* streamChat(
   const attemptBody: Record<string, unknown> = { ...body };
   let resp: Response | null = null;
   while (true) {
+    // 每次尝试都按当前 sendReasoning 重建 messages：回退去掉 reasoning_content 时才真的生效
+    attemptBody.messages = buildMessages(messages, true, settings.screenshotBurnAfterRead, sendReasoning, settings.imageKeepLast);
     const payloadText = await send({ ...attemptBody });
     try {
       resp = await fetch(endpoint(settings.apiBaseUrl), {
@@ -284,6 +384,38 @@ export async function* streamChat(
     if (rejected && (status === 400 || status === 422 || status === 500)) {
       delete attemptBody[rejected];
       console.warn('[llm] 服务端拒绝可选字段 ' + rejected + '（HTTP ' + status + '），已去掉重试：' + detail);
+      continue;
+    }
+    // reasoning_content 是 DeepSeek 私有字段：换成不认识它的服务商/网关时去掉重试一次。
+    // 判据必须同时满足「未知字段类措辞」+「字段名」——DeepSeek 自己的
+    // “must be passed back” 报错也含字段名，只看字段名会把真问题误判成「不支持该字段」。
+    if (sendReasoning && (status === 400 || status === 422) &&
+      /reasoning[_ ]?content/i.test(detail) &&
+      /(unrecognized|unknown|unexpected|unsupported|not supported|not permitted|extra field)/i.test(detail)) {
+      sendReasoning = false;
+      reasoningRejected.add(reasoningId);
+      console.warn('[llm] 服务端不接受 reasoning_content（HTTP ' + status + '），已去掉该字段重试：' + detail);
+      continue;
+    }
+    // reasoning_effort 的 max 是非官方扩展档：只认 minimal/low/medium/high 的服务商直接 400。
+    // 这里自动降级为 high 重试一次并记住该端点；若连字段本身都不被认识，则整段省略。
+    // 每个端点只降级一次（effortFallback 一旦有记录就不再分支），降级后仍失败就照常报错，
+    // 避免「不支持 → 降级 → 还不支持 → 再降级」的死循环。
+    if ((status === 400 || status === 422) &&
+      typeof attemptBody.reasoning_effort === 'string' &&
+      !effortFallback.has(reasoningId) &&
+      looksLikeEffortRejection(detail)) {
+      if (String(attemptBody.reasoning_effort).toLowerCase() === 'max') {
+        effortFallback.set(reasoningId, 'high');
+        attemptBody.reasoning_effort = 'high';
+        console.warn('[llm] 服务商不接受 reasoning_effort=max（HTTP ' + status + '），已自动回退 high 重试：' + detail);
+        yield { type: 'notice', text: '思考强度 max 未被服务商接受（HTTP ' + status + '），已自动回退为 high 继续本轮。' };
+      } else {
+        effortFallback.set(reasoningId, 'none');
+        delete attemptBody.reasoning_effort;
+        console.warn('[llm] 服务商不接受 reasoning_effort（HTTP ' + status + '），已省略该字段重试：' + detail);
+        yield { type: 'notice', text: '服务商不接受 reasoning_effort 参数（HTTP ' + status + '），本轮已省略思考强度设置。' };
+      }
       continue;
     }
     throw new LlmError('HTTP ' + status + ' ' + (resp.statusText || '') + ': ' + detail);

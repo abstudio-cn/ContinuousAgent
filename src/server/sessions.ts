@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
-  ChatItem, ChatMessage, SessionInfo, SessionSceneState,
+  ChatItem, ChatMessage, SessionInfo, SessionModelState, SessionSceneState,
   SessionSearchGroup, SessionSearchHit, SessionSearchReport, SessionSearchScope,
 } from '../shared/types.js';
 import { NOTES_TEMPLATE, RECORD_TEMPLATE } from '../shared/prompt.js';
@@ -10,7 +10,8 @@ import { ensureDir, stamp } from './paths.js';
 import type { ServerSettings } from './settings.js';
 import { sanitizeHistory, trimHistoryMessages } from './history.js';
 
-interface SessionMeta {
+/** 会话元数据（index.json 的一行）；parentId 非空即子会话。 */
+export interface SessionMeta {
   id: string;
   title: string;
   createdAt: number;
@@ -19,10 +20,20 @@ interface SessionMeta {
   toolScene?: SceneId;
   /** 本会话是否注入场景工具指引；缺省表示「沿用全局设置」 */
   sceneGuideEnabled?: boolean;
+  /**
+   * 本会话选中的模型配置 id；缺省表示「沿用全局默认模型」（settings.activeModelId）。
+   * 新建会话不写该字段，所以「新对话用默认模型、用户选过就保持」是同一套语义。
+   */
+  modelId?: string;
+  /** 父会话 id：子会话指向发布它的主会话；缺省表示这是主会话 */
+  parentId?: string;
 }
 
 /** 会话级场景的生效值（未单独设置的部分回落全局设置） */
 export type SessionScene = SessionSceneState;
+
+/** 会话级模型选择（未单独选择时回落全局默认模型） */
+export type SessionModel = SessionModelState;
 
 interface RuntimeMeta {
   turn: number;
@@ -123,8 +134,37 @@ export class SessionStore {
     return this.preferExisting(id, this.getSettings().gameRecordFileName || 'game_state.md', 'game_state.md');
   }
 
+  /**
+   * 工作笔记路径：子会话与父会话**共享同一份笔记**，所以一律解析到根会话。
+   * 子会话目录里不会生成笔记文件（写入权限由工具层禁掉，见 tools.ts 的 read-only 判定）。
+   */
   notesPath(id: string): string {
-    return this.preferExisting(id, this.getSettings().gameNotesFileName || 'game_notes.md', 'game_notes.md');
+    return this.preferExisting(
+      this.rootOf(id),
+      this.getSettings().gameNotesFileName || 'game_notes.md',
+      'game_notes.md',
+    );
+  }
+
+  /** 沿 parentId 上溯到主会话（最多 8 层，防数据损坏时死循环）。 */
+  rootOf(id: string): string {
+    let cur = id;
+    for (let i = 0; i < 8; i++) {
+      const parent = this.get(cur)?.parentId;
+      if (!parent || !this.get(parent)) return cur;
+      cur = parent;
+    }
+    return cur;
+  }
+
+  /** 某会话直接发布的子会话（按创建时间正序）。 */
+  childrenOf(id: string): SessionMeta[] {
+    return this.meta.filter((m) => m.parentId === id).sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** 是否是子会话（有父会话）。 */
+  isSubSession(id: string): boolean {
+    return !!this.get(id)?.parentId;
   }
 
   /** 兼容改名前的旧文件名：新名字不存在但旧文件在时，继续用旧文件，避免历史内容“消失”。 */
@@ -145,9 +185,10 @@ export class SessionStore {
     return this.meta.find((m) => m.id === id) ?? null;
   }
 
-  create(title?: string): SessionMeta {
+  create(title?: string, parentId?: string): SessionMeta {
     const now = Date.now();
     const id = 's' + now.toString(36) + Math.random().toString(36).slice(2, 6);
+    const parent = parentId ? this.get(parentId) : null;
     const meta: SessionMeta = {
       id,
       title: (title || '').trim() || defaultTitle(now),
@@ -155,7 +196,10 @@ export class SessionStore {
       updatedAt: now,
       // 新会话的默认场景固定为「通用」：不跟随全局设置，避免新建的对话凭空带上
       // 之前为某个对话选过的场景。全局 toolScene 只对更早的「无场景字段」会话生效。
-      toolScene: DEFAULT_SCENE,
+      // 子会话例外：直接继承父会话的生效场景，保证同一批子任务风格一致。
+      toolScene: parent ? this.sceneOf(parent.id).toolScene : DEFAULT_SCENE,
+      // 模型同理：主会话不写字段（= 用默认模型），子会话继承父会话当前选中的模型
+      ...(parent ? { modelId: this.modelOf(parent.id).modelId || undefined, parentId: parent.id } : {}),
     };
     this.meta.push(meta);
     this.writeIndex();
@@ -200,6 +244,35 @@ export class SessionStore {
     return this.sceneOf(id);
   }
 
+  /**
+   * 读取会话当前选中的模型：会话里单独选过（且该配置仍存在）就用它，
+   * 否则回落全局默认模型。旧会话没有该字段，因此行为与改动前一致。
+   */
+  modelOf(id: string): SessionModel {
+    const s = this.getSettings();
+    const exists = (mid: string) => !!mid && s.modelProfiles.some((m) => m.id === mid);
+    const fallback = exists(s.activeModelId) ? s.activeModelId : '';
+    const meta = this.get(id);
+    const chosen = meta && typeof meta.modelId === 'string' ? meta.modelId.trim() : '';
+    if (exists(chosen)) return { modelId: chosen, inherited: false };
+    return { modelId: fallback, inherited: true };
+  }
+
+  /**
+   * 设置会话级模型：传 '' 或已不存在的 id 表示「清除选择、回到默认模型」。
+   * 会话不存在返回 null。
+   */
+  setModel(id: string, modelId: unknown): SessionModel | null {
+    const meta = this.get(id);
+    if (!meta) return null;
+    const want = typeof modelId === 'string' ? modelId.trim() : '';
+    if (want && this.getSettings().modelProfiles.some((m) => m.id === want)) meta.modelId = want;
+    else delete meta.modelId;
+    meta.updatedAt = Date.now();
+    this.writeIndex();
+    return this.modelOf(id);
+  }
+
   rename(id: string, title: string): SessionMeta | null {
     const meta = this.get(id);
     if (!meta) return null;
@@ -224,6 +297,8 @@ export class SessionStore {
   remove(id: string): boolean {
     const meta = this.get(id);
     if (!meta) return false;
+    // 删除主会话时连带删除它的子会话（子会话目录同样移入回收站，7 天内可恢复）
+    for (const child of this.childrenOf(id)) this.remove(child.id);
     const sessionDir = this.dataDirFor(id);
     if (fs.existsSync(sessionDir)) {
       const trash = path.join(this.getSettings().workspacePath, '.trash');
@@ -361,7 +436,8 @@ export class SessionStore {
 
       if (scope === 'all') {
         consider('record', '', '', this.readTextIfExists(this.recordPath(meta.id)));
-        consider('notes', '', '', this.readTextIfExists(this.notesPath(meta.id)));
+        // 子会话与父会话共享同一份笔记：只在主会话上统计一次，避免同一段内容重复命中
+        if (!meta.parentId) consider('notes', '', '', this.readTextIfExists(this.notesPath(meta.id)));
       }
 
       if (hitCount > 0) {
@@ -489,6 +565,7 @@ export class SessionStore {
       createdAt: m.createdAt,
       updatedAt: m.updatedAt,
       running: runningIds.has(m.id),
+      parentId: m.parentId ?? null,
       recordLength: this.safeLength(this.recordPath(m.id)),
       notesLength: this.safeLength(this.notesPath(m.id)),
     }));

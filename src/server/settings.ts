@@ -14,6 +14,11 @@ export interface ServerSettings extends Omit<AppSettings, 'modelProfiles'> {
   apiKey: string;
   cloudTtsApiKey: string;
   modelProfiles: ServerModelProfile[];
+  /**
+   * 访问密码的 scrypt 加盐哈希（空串 = 未设置密码 = 自动登录）。
+   * 只经 POST /api/auth/password 写入，**不接受**来自通用设置接口的赋值。
+   */
+  passwordHash: string;
 }
 
 /** 多模型数量上限（防止设置文件与下拉框被写爆）。 */
@@ -36,6 +41,13 @@ export function defaultSettings(): ServerSettings {
     // 外观：'dark' 深色（默认）| 'light' 白天
     theme: 'dark',
 
+    // 初始化向导：昵称会进每轮运行时上下文；onboarded 决定是否自动弹出向导
+    userName: '',
+    onboarded: false,
+
+    // 访问密码（scrypt 哈希；空串 = 自动登录）
+    passwordHash: '',
+
     // 价格统计：单价按「每百万 tokens」计，均为 0 表示不计费
     priceCacheHit: 0,
     priceInput: 0,
@@ -49,6 +61,9 @@ export function defaultSettings(): ServerSettings {
     workspacePath: defaultWorkspace(),
     gameRecordFileName: 'work_state.md',
     gameNotesFileName: 'work_notes.md',
+    // 字数上限（字符）；0 表示不限
+    recordMaxChars: 30_000,
+    notesMaxChars: 100_000,
     gameSavePath: '',
 
     allowShell: true,
@@ -74,9 +89,11 @@ export function defaultSettings(): ServerSettings {
     maxTurns: 500,
     historyMaxMessages: 24,
     clickDelayMs: 60,
+    maxConcurrentRuns: 3,
 
     sendScreenshots: true,
     screenshotBurnAfterRead: true,
+    imageKeepLast: 2,
     maxScreenshotWidth: 1600,
     ocrLanguage: 'zh-Hans',
 
@@ -121,7 +138,7 @@ function bool(v: unknown, def: boolean): boolean {
  * 返回 null 表示补丁未带该字段（调用方保持原值）。
  */
 /** 思考强度白名单（口径与全局设置一致：auto = 不发送 reasoning_effort） */
-const PROFILE_EFFORTS = ['auto', 'minimal', 'low', 'medium', 'high'];
+const PROFILE_EFFORTS = ['auto', 'minimal', 'low', 'medium', 'high', 'max'];
 
 /** 可选数值：缺省 / 空串 / 非数字 → undefined（表示「沿用全局」，不写覆盖） */
 function optNum(v: unknown, min: number, max: number): number | undefined {
@@ -202,7 +219,7 @@ export function mergeSettings(base: ServerSettings, patch: Record<string, unknow
   if (typeof p.apiKey === 'string') s.apiKey = p.apiKey.trim();
   s.model = str(p.model, s.model, 200).trim() || s.model;
   const effort = str(p.reasoningEffort, s.reasoningEffort, 20).toLowerCase();
-  s.reasoningEffort = ['auto', 'minimal', 'low', 'medium', 'high'].includes(effort) ? effort : 'auto';
+  s.reasoningEffort = ['auto', 'minimal', 'low', 'medium', 'high', 'max'].includes(effort) ? effort : 'auto';
   s.temperature = clampNum(p.temperature, s.temperature, 0, 2);
   s.maxOutputTokens = clampInt(p.maxOutputTokens, s.maxOutputTokens, 256, 384_000);
   s.disableThinking = bool(p.disableThinking, s.disableThinking);
@@ -216,6 +233,13 @@ export function mergeSettings(base: ServerSettings, patch: Record<string, unknow
   // 外观：只接受 dark / light，其它值一律回退深色
   const theme = str(p.theme, s.theme, 12).toLowerCase();
   s.theme = theme === 'light' ? 'light' : 'dark';
+
+  // 昵称：允许清空（空串 = 不称呼），只做长度与换行清洗
+  if (typeof p.userName === 'string') s.userName = p.userName.replace(/\s+/g, ' ').trim().slice(0, 40);
+  s.onboarded = bool(p.onboarded, s.onboarded);
+
+  // 密码不走这个入口：patch 里即便带了 passwordHash 也**忽略**，
+  // 只能经 setPasswordHash() / clearPasswordHash() 写入。
 
   // 单价允许小数（常见 0.15 / 2.5 这类报价），上限给到 10000 元/百万以防误输
   s.priceCacheHit = clampNum(p.priceCacheHit, s.priceCacheHit, 0, 10_000);
@@ -234,6 +258,10 @@ export function mergeSettings(base: ServerSettings, patch: Record<string, unknow
   const notesName = str(p.gameNotesFileName, s.gameNotesFileName, 120).trim();
   s.gameNotesFileName = notesName && !/[\\/:*?"<>|]/.test(notesName) ? notesName : s.gameNotesFileName;
   if (typeof p.gameSavePath === 'string') s.gameSavePath = p.gameSavePath.trim() ? normalizePath(p.gameSavePath) : '';
+
+  // 字数上限（字符）：0 表示不限
+  s.recordMaxChars = clampInt(p.recordMaxChars, s.recordMaxChars, 0, 1_000_000);
+  s.notesMaxChars = clampInt(p.notesMaxChars, s.notesMaxChars, 0, 1_000_000);
 
   s.allowShell = bool(p.allowShell, s.allowShell);
   s.shellTimeoutMs = clampInt(p.shellTimeoutMs, s.shellTimeoutMs, 1000, 1_800_000);
@@ -258,9 +286,12 @@ export function mergeSettings(base: ServerSettings, patch: Record<string, unknow
   s.maxTurns = clampInt(p.maxTurns, s.maxTurns, 0, 100_000);
   s.historyMaxMessages = clampInt(p.historyMaxMessages, s.historyMaxMessages, 10, 400);
   s.clickDelayMs = clampInt(p.clickDelayMs, s.clickDelayMs, 0, 5000);
+  s.maxConcurrentRuns = clampInt(p.maxConcurrentRuns, s.maxConcurrentRuns, 1, 16);
 
   s.sendScreenshots = bool(p.sendScreenshots, s.sendScreenshots);
   s.screenshotBurnAfterRead = bool(p.screenshotBurnAfterRead, s.screenshotBurnAfterRead);
+  // 历史截图保留张数：0 表示不带走任何历史截图（只发本轮新图），上限 8 张防止请求体失控
+  s.imageKeepLast = clampInt(p.imageKeepLast, s.imageKeepLast, 0, 8);
   s.maxScreenshotWidth = clampInt(p.maxScreenshotWidth, s.maxScreenshotWidth, 320, 2400);
   s.ocrLanguage = str(p.ocrLanguage, s.ocrLanguage, 30) || 'zh-Hans';
 
@@ -287,7 +318,10 @@ export function loadSettings(): ServerSettings {
   try {
     if (!fs.existsSync(file)) return migrateLegacySettings(file, def);
     const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
-    return mergeSettings(def, raw);
+    const merged = mergeSettings(def, raw);
+    // passwordHash 不在 mergeSettings 白名单里（防通用设置接口被写入任意哈希），只从磁盘读回
+    merged.passwordHash = typeof raw.passwordHash === 'string' ? raw.passwordHash : '';
+    return merged;
   } catch {
     return def;
   }
@@ -314,14 +348,29 @@ export function getSettings(): ServerSettings {
   return cached;
 }
 
-export function updateSettings(patch: Record<string, unknown>): ServerSettings {
-  const next = mergeSettings(getSettings(), patch);
+/** 落盘 + 更新内存缓存（所有写设置的入口都走它，保证缓存与磁盘一致）。 */
+function persistSettings(next: ServerSettings): ServerSettings {
   const file = settingsPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // 密钥只落盘在服务端数据目录，权限尽量收紧（POSIX）；Windows 依赖用户目录 ACL。
   fs.writeFileSync(file, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
   cached = next;
   return next;
+}
+
+export function updateSettings(patch: Record<string, unknown>): ServerSettings {
+  return persistSettings(mergeSettings(getSettings(), patch));
+}
+
+/** 写入访问密码哈希（传空串 = 取消密码，回到自动登录）。 */
+export function setPasswordHash(hash: string): ServerSettings {
+  const value = typeof hash === 'string' ? hash.trim() : '';
+  return persistSettings({ ...getSettings(), passwordHash: value });
+}
+
+/** 是否已设置访问密码。 */
+export function hasPassword(): boolean {
+  return !!getSettings().passwordHash;
 }
 
 export function dataDirPath(): string {

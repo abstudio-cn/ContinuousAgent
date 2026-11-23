@@ -65,7 +65,7 @@ export interface ModelProfile {
   model: string;
 
   // ---- 以下为逐项覆盖，缺省 = 沿用全局 ----
-  /** 思考强度：auto|minimal|low|medium|high（auto = 不发送 reasoning_effort） */
+  /** 思考强度：auto|minimal|low|medium|high|max（auto = 不发送 reasoning_effort；max 为部分服务商支持的扩展档） */
   reasoningEffort?: string;
   /** Temperature（0~2） */
   temperature?: number;
@@ -92,7 +92,7 @@ export interface AppSettings {
   // API
   apiBaseUrl: string;
   model: string;
-  reasoningEffort: string; // auto|minimal|low|medium|high
+  reasoningEffort: string; // auto|minimal|low|medium|high|max
   temperature: number;
   maxOutputTokens: number;
   /**
@@ -113,11 +113,20 @@ export interface AppSettings {
   // 外观：深色（默认）/ 白天
   theme: ThemeName;
 
+  /** 用户昵称（初始化欢迎界面填写；每轮注入运行时上下文，让模型按这个称呼跟用户对话） */
+  userName: string;
+  /** 是否已完成初始化欢迎界面（false = 首次打开页面自动弹出向导） */
+  onboarded: boolean;
+
   // 工作空间
   workspacePath: string;
   gameRecordFileName: string;
   gameNotesFileName: string;
   gameSavePath: string;
+  /** 工作记录字数上限（字符）；0 表示不限。默认 30000 */
+  recordMaxChars: number;
+  /** 工作笔记字数上限（字符）；0 表示不限。默认 100000 */
+  notesMaxChars: number;
 
   // 工具权限
   allowShell: boolean;
@@ -154,6 +163,8 @@ export interface AppSettings {
   maxTurns: number;
   historyMaxMessages: number;
   clickDelayMs: number;
+  /** 同时运行的会话数上限（多会话并行；超限时新会话的启动请求回 409） */
+  maxConcurrentRuns: number;
 
   // 价格统计（单价按「每百万 tokens」计；三项都为 0 表示不计费）
   priceCacheHit: number;
@@ -171,6 +182,8 @@ export interface AppSettings {
   // 视觉 / OCR
   sendScreenshots: boolean;
   screenshotBurnAfterRead: boolean;
+  /** 一次请求最多携带多少张历史截图（0 = 不携带历史截图，只发本轮新图） */
+  imageKeepLast: number;
   maxScreenshotWidth: number;
   ocrLanguage: string;
 
@@ -193,6 +206,8 @@ export interface PublicSettings extends Omit<AppSettings, 'modelProfiles'> {
   modelProfiles: PublicModelProfile[];
   hasApiKey: boolean;
   hasCloudTtsApiKey: boolean;
+  /** 是否已设置访问密码（true = 打开页面要先登录；false = 自动登录）。密码哈希永不下发。 */
+  hasPassword: boolean;
 }
 
 export interface WindowInfo {
@@ -224,6 +239,8 @@ export interface SessionInfo {
   running: boolean;
   recordLength: number;
   notesLength: number;
+  /** 父会话 id：子会话指向发布它的主会话；主会话为 null */
+  parentId: string | null;
 }
 
 /** 历史检索范围：chat=标题 + 对话正文；all=再加工具产物与工作记录/笔记。 */
@@ -376,6 +393,16 @@ export interface SessionSceneState {
   inherited: boolean;
 }
 
+/**
+ * 会话级模型选择的生效值。
+ * modelId 为 '' 表示用全局字段（也叫「默认模型」，即未启用多模型时的行为）；
+ * inherited 为真表示本会话没有单独选择，跟随全局默认模型。
+ */
+export interface SessionModelState {
+  modelId: string;
+  inherited: boolean;
+}
+
 export type ServerEvent =
   | { type: 'state'; sessionId: string; status: AgentStatus }
   | { type: 'item_add'; sessionId: string; item: ChatItem }
@@ -389,16 +416,25 @@ export type ServerEvent =
   | { type: 'grants'; sessionId: string; grants: string[] }
   | { type: 'readGrants'; sessionId: string; readGrants: string[] }
   | { type: 'scene'; sessionId: string; scene: SessionSceneState }
+  | { type: 'model'; sessionId: string; model: SessionModelState }
   | { type: 'plugins'; plugins: PluginState };
 
 export interface AppState {
   session: { id: string; title: string };
-  /** 本会话已授权的额外可写目录 */
+  /** 本会话已授权的额外可写目录（不含从父会话继承的部分） */
   grants: string[];
-  /** 本会话已授权的额外可读目录（仅在严格读取模式下起作用） */
+  /** 本会话已授权的额外可读目录（仅在严格读取模式下起作用；不含继承部分） */
   readGrants: string[];
+  /** 本会话直接批准的授权（与 grants 的差别：仅子会话时有区分，便于界面区分「自己批准 / 继承」） */
+  grantsOwn: string[];
+  readGrantsOwn: string[];
+  /** 从父会话链继承来的可用可写/可读目录（仅子会话非空） */
+  grantsInherited: string[];
+  readGrantsInherited: string[];
   /** 本会话生效的工具场景（会话级优先，未设置时回落全局默认） */
   scene: SessionSceneState;
+  /** 本会话生效的模型（会话级优先，未选择时回落全局默认模型） */
+  model: SessionModelState;
   sessions: SessionInfo[];
   settings: PublicSettings;
   status: AgentStatus;
@@ -407,6 +443,7 @@ export interface AppState {
   notes: string;
   notesLength: number;
   notesMax: number;
+  recordMax: number;
   /** 全局技巧库的容量与条目统计（只给界面展示，内容不随状态下发）。 */
   tips: { count: number; chars: number; max: number };
   /** 文件改动备份的统计（只给界面展示，内容不下发）。 */

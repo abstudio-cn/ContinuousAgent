@@ -234,6 +234,19 @@ body.col-resizing * {
 }
 .session-item:hover { background: rgba(32, 39, 57, 0.55); }
 .session-item.active { background: var(--panel-2); border-color: #33405c; }
+/* 子会话：作为主会话下的二级子项（左侧竖线 + 缩进 + 更小的字号） */
+.session-item.sub {
+  margin-left: 16px;
+  padding: 7px 8px 7px 9px;
+  border-left: 2px solid var(--line);
+  border-radius: 0 10px 10px 0;
+  margin-bottom: 3px;
+}
+.session-item.sub:hover { border-left-color: var(--muted); }
+.session-item.sub.active { border-left-color: var(--accent); }
+.session-item.sub .session-title { font-size: 12px; color: var(--muted); }
+.session-item.sub.active .session-title { color: var(--text); }
+.session-branch { color: var(--muted); margin-right: 4px; font-size: 11px; }
 .session-title {
   font-size: 12.8px;
   color: var(--text);
@@ -724,6 +737,36 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
   max-width: 76ch;
 }
 
+/* 「关于」分区：项目信息卡片 + 外链行（颜色全用变量，浅色主题无需额外覆盖） */
+.about-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.015);
+  max-width: 76ch;
+}
+.about-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.about-name { font-size: 17px; font-weight: 600; letter-spacing: 0.2px; }
+.about-version {
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--accent);
+  padding: 1px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-2);
+}
+.about-desc { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.65; }
+.about-link-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: 12.5px; }
+.about-link-label { flex: none; min-width: 74px; color: var(--muted); }
+.about-link { color: var(--accent); text-decoration: none; word-break: break-all; }
+.about-link:hover { text-decoration: underline; }
+.about-link-note { color: var(--muted); font-size: 11.5px; }
+
 /* 字段：自适应多列网格，长文本/复选框按需跨列 */
 .settings-grid {
   display: grid;
@@ -829,7 +872,67 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
 }
 .model-row-btn:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
 .model-row-btn.danger:hover:not(:disabled) { color: var(--danger); border-color: var(--danger); }
+/* 「保存」按钮：主操作色，与「设为当前 / 删除」同排 */
+.model-row-btn.primary {
+  color: var(--accent);
+  border-color: rgba(94, 234, 212, 0.45);
+  background: rgba(94, 234, 212, 0.1);
+}
+.model-row-btn.primary:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: rgba(94, 234, 212, 0.18);
+}
 .model-row-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+/* 折叠态（保存后的简要行）：名称 + 模型名 + 思考强度，右侧「修改、删除」 */
+.model-row-collapsed {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+}
+.model-row-collapsed:hover { background: rgba(94, 234, 212, 0.045); }
+.model-summary { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.model-summary-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.model-summary-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
+.model-summary-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+  min-width: 0;
+}
+.model-summary-item { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.model-summary-k { font-size: 11.5px; color: var(--muted); }
+.model-summary-v {
+  font-size: 12px;
+  color: var(--text);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 300px;
+}
+.model-summary-model .model-summary-v {
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11.5px;
+}
+.model-summary-effort .model-summary-v {
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11.5px;
+}
 .model-row-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -1061,24 +1164,39 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
   transition: border-color 0.15s ease, background 0.15s ease;
 }
 .grants-chip.hidden { display: none; }
-.grants-chip:hover { border-color: #34d399; background: rgba(52, 211, 153, 0.2); }
+.grants-chip:hover {
+  border-color: #34d399;
+  background: rgba(52, 211, 153, 0.2);
+  /* hover 时给 chip 一圈微光：浮层与 chip 明显是同一组交互元素 */
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.16);
+}
 .grants-icon { line-height: 1; }
 .grants-count { font-variant-numeric: tabular-nums; }
 
 /* 悬停浮层：列出本会话已授权的目录（可写 / 只读分组） */
 .grants-pop {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 4px);
   right: -6px;
   z-index: 9999;
   width: max-content;
   min-width: 248px;
-  max-width: min(520px, 70vw);
-  padding: 10px 12px 9px;
-  border: 1px solid #245a48;
+  max-width: min(440px, 56vw);
+  /* 限高：内容多时内部滚动。浮层挂在右上角图标下，向下压太多会贴住工作记录栏首行
+     （显示 sessions/<id>/ 的 .doc-meta）：限高后底边与那一行留出约 13px 的空隙，
+     投影也不再糊在那一行上，视觉上明确是“顶栏图标下面的浮卡”，而不是侧栏的一部分 */
+  max-height: 74px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  padding: 9px 12px 8px;
+  border: 1px solid #3f9270;
   border-radius: 12px;
-  background: rgba(13, 20, 26, 0.97);
-  box-shadow: var(--shadow);
+  background: rgba(10, 17, 22, 0.985);
+  /* 浮层与顶栏背景色接近，靠投影把层次拉开：视觉上像一个挂在图标下的面板，
+     而不是顶栏（或下方工作记录栏）的一部分 */
+  box-shadow: 0 24px 52px rgba(0, 0, 0, 0.62), 0 6px 16px rgba(0, 0, 0, 0.5),
+    0 0 0 1px rgba(94, 234, 212, 0.1);
   color: var(--text);
   font-size: 12px;
   text-align: left;
@@ -1089,15 +1207,35 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
   transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s linear;
   pointer-events: none;
 }
-/* 6px 空隙也接住鼠标，避免移入面板途中闪断 */
-.grants-pop::before {
+/* 接缝与箭头都挂在 chip 而不是浮层上：浮层为了限高开了 overflow 滚动，
+   放在浮层内部的出界元素（top 为负）会被裁掉 */
+.grants-chip::before {
   content: '';
   position: absolute;
-  left: 0;
-  right: 0;
-  top: -7px;
-  height: 7px;
+  left: calc(-1 * min(440px, 56vw));
+  right: -6px;
+  top: 100%;
+  height: 8px;
 }
+/* 指向 🔓 图标的箭头：明确「这是顶栏图标的浮层」，避免看着像飘在工作记录栏里 */
+.grants-chip::after {
+  content: '';
+  position: absolute;
+  top: calc(100% - 1px);
+  right: 18px;
+  width: 9px;
+  height: 9px;
+  background: rgba(10, 17, 22, 0.985);
+  border-left: 1px solid #3f9270;
+  border-top: 1px solid #3f9270;
+  transform: rotate(45deg);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.14s ease, visibility 0.14s linear;
+  pointer-events: none;
+  z-index: 10000;
+}
+.grants-chip:hover::after { opacity: 1; visibility: visible; }
 .grants-chip:hover .grants-pop {
   opacity: 1;
   visibility: visible;
@@ -1662,10 +1800,18 @@ html[data-theme="light"] .grants-chip {
 html[data-theme="light"] .grants-chip:hover {
   border-color: #059669;
   background: rgba(5, 150, 105, 0.16);
+  box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.14);
 }
 html[data-theme="light"] .grants-pop {
-  border: 1px solid #a8d8c6;
-  background: rgba(255, 255, 255, 0.98);
+  border: 1px solid #8fcbb4;
+  background: rgba(255, 255, 255, 0.99);
+  box-shadow: 0 24px 52px rgba(15, 23, 42, 0.22), 0 6px 16px rgba(15, 23, 42, 0.14),
+    0 0 0 1px rgba(5, 150, 105, 0.1);
+}
+html[data-theme="light"] .grants-chip::after {
+  background: rgba(255, 255, 255, 0.99);
+  border-left: 1px solid #8fcbb4;
+  border-top: 1px solid #8fcbb4;
 }
 html[data-theme="light"] .grants-group + .grants-group { border-top: 1px solid #e6ebf4; }
 html[data-theme="light"] .grants-group.read .grants-group-title { color: #1d4ed8; }
@@ -1762,3 +1908,267 @@ html[data-theme="light"] .doc.md blockquote {
 html[data-theme="light"] .doc.md hr {
   background: linear-gradient(90deg, var(--line), rgba(226, 231, 240, 0));
 }
+
+/* ===================== 访问密码登录遮罩 ===================== */
+.login-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: radial-gradient(760px 420px at 50% -10%, #1b2440 0%, rgba(6, 8, 13, 0) 65%), rgba(6, 8, 13, 0.94);
+  backdrop-filter: blur(6px);
+}
+.login-gate.hidden { display: none; }
+.login-card {
+  width: min(420px, 100%);
+  padding: 26px 24px 20px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: #10141d;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.login-logo {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  background: rgba(94, 234, 212, 0.12);
+  color: var(--accent);
+  font-size: 22px;
+}
+.login-title { margin: 2px 0 0; font-size: 18px; }
+.login-note { margin: 0 0 4px; font-size: 12.5px; line-height: 1.65; color: var(--muted); }
+.login-input {
+  width: 100%;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #0c1017;
+  color: var(--text);
+  font-size: 14px;
+}
+.login-input:focus {
+  outline: none;
+  border-color: rgba(94, 234, 212, 0.55);
+  box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.12);
+}
+.login-hint { min-height: 16px; margin: 0; font-size: 12px; color: var(--danger); }
+.login-btn { width: 100%; padding: 10px 14px; }
+.login-foot { margin: 2px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--muted); }
+
+/* ===================== 初始化欢迎向导 ===================== */
+.onboard-overlay {
+  z-index: 80;
+  padding: 22px;
+  background: rgba(4, 6, 10, 0.78);
+  backdrop-filter: blur(4px);
+}
+.onboard-card {
+  width: min(780px, 96vw);
+  max-height: min(760px, 92vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #0f1219;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
+}
+.onboard-head { display: flex; align-items: center; gap: 12px; padding: 16px 20px 10px; }
+.onboard-brand { font-size: 15px; font-weight: 600; letter-spacing: 0.2px; }
+.onboard-skip {
+  margin-left: auto;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.onboard-skip:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+.onboard-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 20px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.onboard-step {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.onboard-step.active {
+  border-color: transparent;
+  background: var(--accent);
+  color: #04211c;
+  font-weight: 600;
+}
+.onboard-step.done { border-color: rgba(94, 234, 212, 0.42); color: var(--accent); }
+.onboard-body { flex: 1; min-height: 0; overflow: auto; padding: 18px 20px 6px; }
+.onboard-title { margin: 0 0 12px; font-size: 15px; }
+.onboard-step-body { display: flex; flex-direction: column; gap: 10px; }
+.onboard-note { margin: 0; font-size: 12.5px; line-height: 1.7; color: var(--muted); }
+.onboard-note.dim { font-size: 11.5px; opacity: 0.82; }
+.onboard-choice-row { display: flex; flex-wrap: wrap; gap: 12px; margin: 4px 0 6px; }
+.onboard-choice {
+  flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #121722;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.onboard-choice:hover { border-color: rgba(94, 234, 212, 0.42); }
+.onboard-choice.active {
+  border-color: var(--accent);
+  background: rgba(94, 234, 212, 0.06);
+  box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.12);
+}
+.onboard-choice-icon { font-size: 20px; }
+.onboard-choice-title { font-size: 13.5px; font-weight: 600; }
+.onboard-choice-note { font-size: 11.5px; color: var(--muted); }
+.onboard-field { display: flex; flex-direction: column; gap: 6px; }
+.onboard-label { font-size: 12px; color: var(--muted); }
+.onboard-input,
+.account-input {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #0c1017;
+  color: var(--text);
+  font-size: 13.5px;
+}
+.onboard-input:focus,
+.account-input:focus {
+  outline: none;
+  border-color: rgba(94, 234, 212, 0.55);
+  box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.12);
+}
+.onboard-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  cursor: pointer;
+}
+.onboard-check input[type="checkbox"] { margin-top: 2px; }
+.onboard-check-text { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
+.onboard-check-hint { font-size: 11.5px; color: var(--muted); }
+.onboard-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+.onboard-browse {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #0c1017;
+}
+.onboard-browse-head { display: flex; align-items: baseline; gap: 10px; }
+.onboard-browse-path { font-size: 11.5px; color: var(--muted); word-break: break-all; }
+.onboard-browse-nav { display: flex; flex-wrap: wrap; gap: 6px; }
+.onboard-dir-list { display: flex; flex-direction: column; gap: 2px; }
+.onboard-dir {
+  padding: 5px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.onboard-dir:hover { background: rgba(94, 234, 212, 0.1); }
+.onboard-dir.up { color: var(--accent); }
+.onboard-dir.shortcut { border: 1px solid var(--line); color: var(--muted); }
+.onboard-dir.empty { color: var(--muted); cursor: default; }
+.onboard-browse-err { font-size: 11.5px; color: var(--danger); }
+.onboard-hint { min-height: 18px; margin: 0; padding: 0 20px; font-size: 12px; color: var(--muted); }
+.onboard-hint.err { color: var(--danger); }
+.onboard-hint.ok { color: var(--ok); }
+.onboard-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--line);
+}
+.onboard-foot .spacer { flex: 1; }
+
+/* ===================== 设置：账户分区 ===================== */
+.account-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel-2);
+}
+.account-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.account-state {
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.account-state.on {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.1);
+  color: var(--ok);
+}
+.account-state.off { color: var(--muted); }
+.account-note { font-size: 12px; color: var(--muted); }
+.account-tip { margin: 0; font-size: 11.5px; line-height: 1.7; color: var(--muted); }
+.account-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px 18px;
+}
+.account-field { display: flex; flex-direction: column; gap: 6px; }
+.account-label { font-size: 12px; color: var(--muted); }
+.account-hint { min-height: 16px; margin: 0; font-size: 12px; color: var(--muted); }
+.account-hint.err { color: var(--danger); }
+.account-hint.ok { color: var(--ok); }
+.account-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* ===================== 浅色主题覆盖 ===================== */
+html[data-theme="light"] .login-gate {
+  background: radial-gradient(760px 420px at 50% -10%, rgba(13, 148, 136, 0.14) 0%, rgba(238, 242, 248, 0) 65%), rgba(238, 242, 248, 0.96);
+}
+html[data-theme="light"] .login-card,
+html[data-theme="light"] .onboard-card { background: #ffffff; }
+html[data-theme="light"] .login-input,
+html[data-theme="light"] .onboard-input,
+html[data-theme="light"] .account-input,
+html[data-theme="light"] .onboard-browse { background: #f7f9fc; border-color: #dbe2ee; color: #1f2937; }
+html[data-theme="light"] .onboard-overlay { background: rgba(24, 32, 48, 0.34); }
+html[data-theme="light"] .onboard-step { background: rgba(30, 41, 59, 0.03); }
+html[data-theme="light"] .onboard-step.active { color: #ffffff; }
+html[data-theme="light"] .onboard-choice { background: #f7f9fc; border-color: #dbe2ee; color: #1f2937; }
+html[data-theme="light"] .onboard-choice.active { background: rgba(13, 148, 136, 0.08); }
+html[data-theme="light"] .onboard-dir:hover { background: rgba(13, 148, 136, 0.1); }
+html[data-theme="light"] .account-card { background: #f7f9fc; }

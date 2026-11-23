@@ -1,5 +1,5 @@
 /**
- * 工具场景（scene）：把「程序开发 / 科研 / 对话 / 游戏操作 / PPT 处理 / 网络安全维护」六类典型任务的
+ * 工具场景（scene）：把「程序开发 / 科研 / 对话 / 游戏操作 / PPT 处理 / 办公协同 / 网络安全维护」七类典型任务的
  * 工具用法差异收敛成**结构化数据**，由服务端按当前场景注入提示词、增强工具描述，客户端只做预览。
  *
  * 约定：
@@ -15,6 +15,8 @@ export const SCENES = [
         id: 'general',
         label: '通用',
         tagline: '默认档：没有特定技术栈的任务。工具全开，按需取用，不套用别的场景的套路。',
+        subSessions: true,
+        subSessionBrief: '子任务必须声明自己负责的范围，输出格式与命名与主会话保持一致，不重复主会话已在做的工作。',
         tools: ['read_file', 'list_directory', 'exec_command', 'update_work_record', 'update_work_notes'],
         rules: [
             '先只读侦察再动手：文件内容、目录结构、命令输出一律以实测为准。',
@@ -27,6 +29,8 @@ export const SCENES = [
         id: 'coding',
         label: '程序开发',
         tagline: '改代码 ≠ 改文本：先定位、最小改动、立刻验证。',
+        subSessions: true,
+        subSessionBrief: '子任务只改自己声明的文件范围；新增代码沿用现有命名、缩进、注释与错误处理风格，UI 改动沿用现有组件与美术规范（配色、圆角、间距、素材风格），不得自行另立风格。',
         tools: ['search_files', 'find_files', 'read_file', 'edit_file', 'apply_patch', 'exec_command', 'changed_backup'],
         rules: [
             '定位先行：search_files / find_files 找定义与调用点，再 read_file 读目标片段；不凭记忆假设文件内容。',
@@ -56,6 +60,8 @@ export const SCENES = [
         id: 'research',
         label: '科研',
         tagline: '先取证再结论：每条结论都要能指回来源与时间。',
+        subSessions: true,
+        subSessionBrief: '子任务沿用同一套检索式写法与来源标注格式（出处 + 抓取时间 + 置信档），同一主题不得各自另创检索与引用风格；结论汇回主会话前先自查口径是否一致。',
         tools: ['web_fetch', 'read_file', 'find_files', 'search_files', 'exec_command', 'append_work_notes'],
         rules: [
             '检索式先宽后窄：先拿术语与同义词摸清领域，再收窄到具体问题。',
@@ -82,6 +88,8 @@ export const SCENES = [
         id: 'chat',
         label: '对话',
         tagline: '以回答为主：不为凑流程而调工具，不写长计划。',
+        subSessions: false,
+        subSessionBrief: '',
         tools: ['read_file', 'web_fetch', 'search_sessions'],
         rules: [
             '先直接回答，结论先行；只有需要外部事实（实时信息、本机文件、历史对话）时才调工具查证。',
@@ -104,6 +112,8 @@ export const SCENES = [
         id: 'game',
         label: '游戏操作',
         tagline: '桌面与游戏操作：观察 → 单步执行 → 立刻回看。',
+        subSessions: false,
+        subSessionBrief: '',
         tools: ['list_windows', 'select_window', 'screenshot_background', 'ocr', 'mouse_click', 'key_press', 'wait'],
         rules: [
             '定位：先 list_windows 看 pid / 标题 / 客户区尺寸，再 select_window 选定；多会话并行时用 activate:false 或 screenshot_background，避免抢前台。',
@@ -132,6 +142,8 @@ export const SCENES = [
         id: 'slides',
         label: 'PPT 处理',
         tagline: '演示文稿：能程序化改就别点界面，改完必须渲染核对。',
+        subSessions: true,
+        subSessionBrief: '子任务只负责自己那几页的内容，主体脉络与主会话给定的大纲一致；母版、版式、字体、配色、图表样式一律沿用同一份模板口径，不得另创风格。',
         tools: ['exec_command', 'read_file', 'write_file', 'view_image', 'find_files'],
         rules: [
             '优先程序化：python-pptx 或 PowerPoint COM 生成/修改，可重复、可版本化；手工点界面只用于最终视觉微调。',
@@ -155,9 +167,45 @@ export const SCENES = [
         },
     },
     {
+        id: 'office',
+        label: '办公协同',
+        tagline: '办公协同：先对齐口径与截止时间，再产出可转交的文件；对外动作一律先起草、不擅自发送。',
+        subSessions: true,
+        subSessionBrief: '子任务只负责自己声明的章节、表格或资料检索；称谓、术语、日期格式、编号与文档模板沿用主会话给定的口径；不擅自对外发送任何内容（邮件/消息/共享文件），产出交回主会话统一排版与核对。',
+        tools: ['office_todo', 'office_doc', 'read_file', 'write_file', 'exec_command', 'clipboard_write', 'view_image', 'spawn_sub_session'],
+        rules: [
+            '先立四要素：把请求拆成「谁 / 做什么 / 什么时候 / 交付物」；缺项按默认口径补齐，并在产出里标注假设，不空等。',
+            '产出必须落盘、可转交：纪要、周报、清单写成文件（office_doc / write_file），文件名带日期或版本；只把结论留在对话里等于没交付。',
+            '永不覆盖原件：改用户既有的文档/表格前先备份原件（Copy-Item），输出另存新文件；office_doc 覆盖已有文档必须显式 overwrite=true。',
+            '能程序化就别点界面：docx/xlsx 的批量生成与改字段用 python-docx / openpyxl / COM 脚本（先落成 .py/.ps1 再执行），界面只做最后微调。',
+            '对外动作只起草不发送：邮件、群消息、日历邀请、共享链接一律生成草稿（文件或剪贴板）由用户自己发出，除非用户明确逐条授权。',
+            '待办要可追踪：每场会/每个任务把「事项 + 负责人 + 截止时间 + 状态」记进 office_todo，收尾时 list 一次并单列逾期与待确认项。',
+            '多人拆活：章节、表格、资料检索互不依赖时用 spawn_sub_session 并行，自己汇总并统一口径与排版。',
+        ],
+        pitfalls: [
+            '把口头需求直接写成成品，对象、数字、时间没核对就交付。',
+            '擅自替用户发邮件、建日程或改共享文件，发出去就撤不回来。',
+            '只给对话里的一段文字，没有落盘文件与版本，别人接不走也查不到。',
+            '把「[客户名]」「待填」这类占位当成品交付，用户还得自己补一遍。',
+            '中文字体与表格列宽没显式设置，交到别人的电脑上排版崩。',
+        ],
+        toolHints: {
+            office_doc: '写纪要/周报/邮件草稿默认套模板骨架（结论 / 待办 / 责任人 / 截止）；覆盖已有文档必须传 overwrite=true。',
+            office_todo: '待办统一记在这里（负责人、截止时间、状态）；收尾时 list 一次核对逾期与阻塞项。',
+            read_file: '先读会议原始记录、表格关键列再动笔，别按印象写纪要；大文件用 offset 分段。',
+            write_file: '生成的脚本与数据文件放工作空间；覆盖已有文件会先备份原件。',
+            exec_command: 'docx/xlsx 批处理写成 .py/.ps1 落盘再执行（openpyxl / python-docx / COM），脚本末尾 Quit 并释放对象。',
+            clipboard_write: '要贴进邮件或聊天窗口时先写剪贴板，由用户自己粘贴发送；不要替用户点发送。',
+            view_image: '交付前把导出的页面/表格截图看一眼：溢出、串行、字体替换只能靠看图发现。',
+            spawn_sub_session: '章节/表格/资料各自独立时并行派子会话，写清交付物与格式；汇回后统一排版与口径。',
+        },
+    },
+    {
         id: 'security',
         label: '网络安全维护',
         tagline: '安全排查：只读优先、留证据、不越权、不动生产。',
+        subSessions: true,
+        subSessionBrief: '子任务沿用主会话确定的知识库口径（判断标准、证据格式、术语）与行动边界，不擅自扩大排查范围、不改生产配置；发现越界需求先报回主会话。',
         tools: ['exec_command', 'read_file', 'search_files', 'process_list', 'get_environment', 'append_work_notes'],
         rules: [
             '范围：只排查用户明确授权的本机/自有资产；对第三方目标的扫描、爆破、利用一律拒绝并说明原因。',
