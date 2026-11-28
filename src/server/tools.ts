@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import type { SessionSearchReport, WindowInfo } from '../shared/types.js';
+import type { ChoiceOption, SessionSearchReport, WindowInfo } from '../shared/types.js';
 import { TIP_MAX_CHARS } from '../shared/prompt.js';
 import type { ServerSettings } from './settings.js';
 import type { GlobalTipsStore } from './tips.js';
@@ -10,7 +11,7 @@ import { formatCharLimit, WorkNotesService, WorkRecordService } from './record.j
 import { ensureDir, isInsideWorkspace, normalizePath, stamp, timeLabel } from './paths.js';
 import { NativeBridge } from './native.js';
 import { ChangedBackupStore } from './backup.js';
-import type { ToolSpec } from './llm.js';
+import { isDeliverableImage, sniffImageMime, type ToolSpec } from './llm.js';
 import { buildInvocation, type PluginAuditRequest, type PluginRegistry } from './plugins.js';
 import { SCENES, enhanceToolDescription, getScene, isSceneId, sceneGuideBlock, type SceneId } from '../shared/scenes.js'
 import { DOC_KINDS, OfficeError, OfficeStore, TODO_STATUSES, formatTodoList, isDocKind, todoStatusLabel, todayText } from './office.js'
@@ -129,6 +130,48 @@ function truncate(s: string, n: number): string {
 /** PowerShell 单引号字符串转义。 */
 function psQuote(s: string): string {
   return "'" + String(s).replace(/'/g, "''") + "'";
+}
+
+/**
+ * PowerShell 5.1 的三个实测坑与统一修法（对照证据见工作空间 probe-ps*.mjs）：
+ * 1) 控制台输出编码是系统 ANSI（中文变 GBK 乱码）→ OutputEncoding / Console.OutputEncoding 设为 UTF-8；
+ * 2) 原生命令退出码不会成为 powershell.exe 的退出码（node -e "process.exit(7)" 实测得到 1）→ 尾部透传 $LASTEXITCODE；
+ * 3) `>` / `>>` 重定向写 UTF-16LE（14 字节，fffe 头）→ 给 Out-File / Set-Content / Add-Content 设 Encoding=utf8 默认值
+ *    （实测：重定向操作符会采用这些默认值；注意写出的 UTF-8 带 BOM）。
+ * 行尾一律用 \r\n：命令末尾若是 `# 行注释`，单行拼接会把尾注一起注释掉，退出码就悄悄丢了。
+ */
+const PS_PRELUDE = [
+  "$ProgressPreference='SilentlyContinue'",
+  "$ErrorActionPreference='Continue'",
+  '[Console]::OutputEncoding=[Text.Encoding]::UTF8',
+  '$OutputEncoding=[Text.Encoding]::UTF8',
+  "$PSDefaultParameterValues['Out-File:Encoding']='utf8'",
+  "$PSDefaultParameterValues['Set-Content:Encoding']='utf8'",
+  "$PSDefaultParameterValues['Add-Content:Encoding']='utf8'",
+].join('\r\n') + '\r\n';
+
+/** 透传原生命令退出码；$LASTEXITCODE 为 $null（纯 cmdlet 脚本）时不改退出码。 */
+const PS_EXIT_TAIL = '\r\n$__caLast = $LASTEXITCODE\r\nif ($null -ne $__caLast) { exit $__caLast }\r\n';
+
+/**
+ * 无 BOM 的 UTF-8 写文件 helper：`>` 与 Out-File 修好后写出的 UTF-8 仍带 BOM，
+ * JSON / CSV 的消费方（JSON.parse 等）会因此报错，需要无 BOM 时用本函数。
+ */
+const PS_HELPER_FUNCS = [
+  'function Write-Utf8File { param([string]$Path,[string]$Text,[switch]$Append)',
+  '  $enc = New-Object System.Text.UTF8Encoding($false)',
+  '  if ($Append) { [IO.File]::AppendAllText($Path, $Text, $enc) } else { [IO.File]::WriteAllText($Path, $Text, $enc) }',
+  '}',
+].join('\r\n') + '\r\n';
+
+/** 只加编码修复、不带退出码尾注（给内部 powershell 调用用，避免被上次的 $LASTEXITCODE 干扰）。 */
+function psPrefix(script: string): string {
+  return PS_PRELUDE + script;
+}
+
+/** 完整包装：编码修复 + 脚本 + 退出码透传。 */
+function psWrap(script: string): string {
+  return PS_PRELUDE + script + PS_EXIT_TAIL;
 }
 
 /** HTML → 纯文本（保留段落与链接文本，去掉脚本与样式）。 */
@@ -326,9 +369,71 @@ function runProcess(cmd: string, args: string[], opts: RunOptions = {}): Promise
   return new Proc(cmd, args, opts).result;
 }
 
-/** 目录授权请求的代理：由外层（HTTP/UI）实现“问用户一次”的交互。 */
+/**
+ * 删除类命令的强特征：exec_command 命中即拒绝。
+ * 删除文件/目录唯一合法的途径是 delete_path（设置里可要求每次删除先请用户确认），
+ * 这里只认「明显在删东西」的写法，不走字面全匹配，避免把普通文本当命令拦掉。
+ */
+const DELETE_COMMAND_PATTERNS: Array<{ re: RegExp; label: string }> = [
+  // 命令位置（行首 / ; | & ( 换行）后的删除命令，且后面确实跟着参数
+  { re: /(^|[;&|(\n])\s*(remove-item|rmdir|rd|del|erase|rm|unlink)\s+[-\w$\/*.]/i, label: '删除命令（Remove-Item / del / rd / rm / unlink）' },
+  { re: /\bremove-item\b/i, label: 'Remove-Item' },
+  { re: /\brm\s+-[rf]{1,2}\b/i, label: 'rm -rf' },
+  { re: /\bdel\s+\/[fsqa]/i, label: 'del /f' },
+  { re: /\bclear-content\b/i, label: 'Clear-Content（清空文件内容）' },
+  { re: /\bgit\s+(rm|clean)\b/i, label: 'git rm / git clean' },
+  { re: /\bfs\.(rm|rmdir|unlink)(sync)?\s*\(/i, label: 'Node 删除 API（fs.rm / fs.unlink）' },
+  { re: /\bfs\.promises\.(rm|rmdir|unlink)\s*\(/i, label: 'Node 删除 API（fs.promises.rm）' },
+  { re: /\bshutil\.rmtree\s*\(/i, label: 'Python shutil.rmtree' },
+  { re: /\bos\.(remove|unlink|rmdir)\s*\(/i, label: 'Python os.remove / os.unlink' },
+  { re: /\[(io\.|system\.io\.)?(file|directory)[^\]]*\]::delete/i, label: '.NET Delete API' },
+  // 任意对象的删除式方法调用（含 require('fs').rmSync(...) 这类绕开 fs. 前缀的写法）
+  { re: /\.(rm|rmdir|unlink)(sync)?\s*\(/i, label: '删除 API 调用（.rm / .rmdir / .unlink）' },
+];
+
+/** 命令里是否包含删除手法；命中返回特征说明，否则 null。 */
+function detectDeleteCommand(command: string): string | null {
+  for (const p of DELETE_COMMAND_PATTERNS) {
+    if (p.re.test(command)) return p.label;
+  }
+  return null;
+}
+
+/** 目录/删除授权请求的代理：由外层（HTTP/UI）实现“问用户一次”的交互。 */
 export interface AccessBroker {
-  ask(target: string, reason: string, kind: 'read' | 'write'): Promise<boolean>;
+  /**
+   * kind='delete' 表示删除文件授权（一次一议，不写目录白名单）。
+   * signal 可选：运行被中断时用它把等待中的授权请求收尾，避免永久挂住。
+   */
+  ask(target: string, reason: string, kind: 'read' | 'write' | 'delete', signal?: AbortSignal): Promise<boolean>;
+}
+
+/** 选项卡片里的一项（服务端回给 UI 的结构，与 shared/types 的 ChoiceOption 同形） */
+export type { ChoiceOption };
+
+/** 一次「让用户选」的请求：问题 + 候选 + 多选/自定义开关 + 超时 */
+export interface ChoiceRequest {
+  question: string;
+  options: ChoiceOption[];
+  multiple: boolean;
+  allowCustom: boolean;
+  timeoutMs: number;
+}
+
+/** 用户的选择结果；selected 为选中的候选（空表示没选），custom 为用户自己填写的内容 */
+export interface ChoiceAnswer {
+  /** pending = 已登记、等用户点选（非阻塞实现的常态；用户点选后由服务端自动续跑） */
+  status: 'answered' | 'timeout' | 'canceled' | 'pending';
+  selected: ChoiceOption[];
+  custom: string;
+}
+
+/**
+ * 选项交互代理：由外层（HTTP/UI）实现「把选项登记到界面」——**登记即返回**，不等用户点选。
+ * 用户点选由外层记录、并由外层自动带着选择开启新一轮；工具调用不阻塞本轮运行。
+ */
+export interface ChoiceBroker {
+  ask(req: ChoiceRequest): ChoiceAnswer;
 }
 
 /** 子会话发布请求：主会话用 spawn_sub_session 派发一个异步子任务。 */
@@ -433,6 +538,8 @@ export class ToolExecutor {
   private inheritedGrantedPaths: string[] = [];
   private inheritedReadPaths: string[] = [];
   private broker: AccessBroker | null = null;
+  /** 选项卡片代理：null 表示当前没有界面可展示选项（ask_user 会明确告知模型改用正文提问） */
+  private choiceBroker: ChoiceBroker | null = null;
 
   /** 插件注册表：null 表示插件系统未接线（此时插件工具一律不存在）。 */
   private plugins: PluginRegistry | null = null;
@@ -440,7 +547,7 @@ export class ToolExecutor {
    * 插件调用审计代理：每次插件执行前都要经过它拿到用户确认。
    * 没有它（例如没有界面连接）时插件一律拒绝执行——审计不可绕过。
    */
-  private pluginAuditor: ((request: PluginAuditRequest) => Promise<boolean>) | null = null;
+  private pluginAuditor: ((request: PluginAuditRequest, signal?: AbortSignal) => Promise<boolean>) | null = null;
 
   /** 会话改名回调：由外层注入（写 SessionStore 并广播），供模型在收尾时给会话命名。 */
   private sessionRenamer: ((sessionId: string, title: string) => string | null) | null = null;
@@ -497,6 +604,11 @@ export class ToolExecutor {
   /** 注册目录授权代理；没有 UI 连接时为 null。 */
   setAccessBroker(broker: AccessBroker | null): void {
     this.broker = broker;
+  }
+
+  /** 注册选项交互代理；没有 UI 连接时为 null。 */
+  setChoiceBroker(broker: ChoiceBroker | null): void {
+    this.choiceBroker = broker;
   }
 
   /** 注册会话改名回调；返回最终标题，会话不存在时返回 null。 */
@@ -727,33 +839,64 @@ export class ToolExecutor {
     }
     if (s.gameSavePath) lines.push('- 用户提供的存档路径提示: ' + s.gameSavePath);
 
-    if (!this.native.available) {
-      lines.push('- 原生控制不可用: ' + this.native.detail);
-      lines.push('- 因此 screenshot / OCR / 鼠标 / 键盘 / 窗口工具都会失败；改用文件、命令、网页与记录工具，并在正文中说明受限原因。');
-    } else if (this.targetInfo) {
-      const t = this.targetInfo;
-      lines.push('- 目标窗口: PID=' + t.pid + ' | ' + t.processName + ' | ' + t.title);
-      lines.push('- 客户区尺寸: ' + t.width + 'x' + t.height + '（坐标范围 0..' + Math.max(0, t.width - 1) +
-        ', 0..' + Math.max(0, t.height - 1) + '）');
-      lines.push('- 鼠标/键盘/OCR 坐标均使用客户区坐标（左上角为 0,0），不需要考虑屏幕位置。');
+    const isAndroid = process.platform === 'android';
+    if (isAndroid) {
+      if (!this.native.available) {
+        lines.push('- 原生控制不可用: ' + this.native.detail);
+        lines.push('- 因此 ui_snapshot / screenshot / 点按 / 滑动 / 输入工具都会失败；改用文件、命令、网页与记录工具，并在正文说明受限原因。');
+      } else {
+        lines.push('- 运行平台: Android（手机）。只有一块屏幕，坐标基准是**屏幕像素**（左上 0,0），没有「客户区 / 窗口」概念。');
+        const t = this.targetInfo;
+        if (t) lines.push('- 当前屏幕像素尺寸: ' + t.width + 'x' + t.height + '（坐标范围 0..' + Math.max(0, t.width - 1) + ', 0..' + Math.max(0, t.height - 1) + '）');
+        lines.push('- 看界面 / 找按钮优先用 ui_snapshot：它直接给出控件文字、类型、可点击中心点与 bounds，比截图更准；需要整屏画面用 screenshot。安卓没有本地 OCR，不要调用 ocr。');
+        lines.push('- 手机上没有的工具（调了必失败，不要试）：ocr、clipboard_read、clipboard_write，以及任何「主窗口 / 客户区 / PrintWindow / 最小化窗口」语义——手机只有一块屏幕。');
+        lines.push('- 启动 App 用 launch_app：target 传包名（com.xxx）或应用名（如 Notesnook）；不确定包名先调 app_list {filter:"关键字"} 拿准确值，别猜。');
+        lines.push('- 写入文字的标准打法：ui_snapshot 找到输入框 → mouse_click 点它的中心聚焦 → type_text；中文较长时分段写。type_text 会回报实际通道（set-text / 全选粘贴 / 输入法提交），拿不到提示就按提示做；adb_shell 的 input text 不支持中文，别拿它写中文。');
+        lines.push('- 点按用 mouse_click(x,y)；滑动 / 拖动用 mouse_drag；长按用 long_press(x,y,duration_ms)；滚动用 scroll；系统键（back / home / recents）用 key_press。mouse_move 是空操作（手机无悬停）。');
+        lines.push('- type_text 在 WebView 富文本（如 Notesnook 的正文层）上只认输入法通道：需先让用户把「ContinuousAgent 输入法」设为当前输入法（App 初始化页「输入法」一行），之后 type_text 会自动走它。返回 ime-commit-unverified 是「已提交但无法自动回读校验」，不是失败——此时等 2~3 秒再 ui_snapshot 回读（写入后可能短暂白屏重排），已出现就绝不要再写第二遍，否则会重复叠字；若 ui_snapshot 连续返回 0 个节点（WebView 重排中，或不向无障碍暴露正文），这同样不代表失败：按 key_press back 退回列表页，从笔记条目的摘要文字确认已落盘，绝不要因此重写。');
+        lines.push('- 安卓没有剪贴板工具（剪贴板仅在 Windows 可用）。');
+      }
+      if (!s.sendScreenshots) {
+        lines.push('- 截图图像未随请求发送：需要读文字请用 ui_snapshot（控件树自带文字与坐标）；screenshot 仅返回屏幕尺寸等元信息。');
+      }
     } else {
-      lines.push('- 尚未选择目标窗口。请先调用 list_windows，再用 select_window 选择。');
-    }
-    if (!s.sendScreenshots) {
-      lines.push('- 当前会话不发送截图图像：请使用 ocr 读取画面文字；screenshot 只返回窗口尺寸等元信息，不要依赖其视觉内容。');
-    }
-    if (this.native.available) {
-      lines.push('- 多会话并行或不想切窗口时用 screenshot_background 观察目标窗口：它只走 PrintWindow，不激活、不改前后台与叠放顺序，被遮挡也能拿到窗口自己的画面；screenshot 在窗口被遮挡时可能抓到上层窗口的画面。');
+      if (!this.native.available) {
+        lines.push('- 原生控制不可用: ' + this.native.detail);
+        lines.push('- 因此 screenshot / OCR / 鼠标 / 键盘 / 窗口工具都会失败；改用文件、命令、网页与记录工具，并在正文中说明受限原因。');
+      } else if (this.targetInfo) {
+        const t = this.targetInfo;
+        lines.push('- 目标窗口: PID=' + t.pid + ' | ' + t.processName + ' | ' + t.title);
+        lines.push('- 客户区尺寸: ' + t.width + 'x' + t.height + '（坐标范围 0..' + Math.max(0, t.width - 1) +
+          ', 0..' + Math.max(0, t.height - 1) + '）');
+        lines.push('- 鼠标/键盘/OCR 坐标均使用客户区坐标（左上角为 0,0），不需要考虑屏幕位置。');
+      } else {
+        lines.push('- 尚未选择目标窗口。请先调用 list_windows，再用 select_window 选择。');
+      }
+      if (!s.sendScreenshots) {
+        lines.push('- 截图图像未随请求发送（设置「视觉与 OCR」→「把窗口截图发送给模型」为关闭）：请使用 ocr 读取画面文字；screenshot 只返回窗口尺寸等元信息，不要依赖其视觉内容。');
+      }
+      if (this.native.available) {
+        lines.push('- 多会话并行或不想切窗口时用 screenshot_background 观察目标窗口：它只走 PrintWindow，不激活、不改前后台与叠放顺序，被遮挡也能拿到窗口自己的画面；screenshot 在窗口被遮挡时可能抓到上层窗口的画面。');
+      }
     }
     lines.push(s.continuousMode
       ? '- 运行模式：持续托管。完成一轮后会自动继续。'
       : '- 运行模式：单轮任务。完成用户本次要求后立即输出最终答复并停止；不要再调用工具、不要自行继续观察。');
     lines.push('- 中断由用户在网页上点击“中断运行”，你不需要也不应该模拟它。');
-    lines.push('- 通用工具：exec_command（' + (process.platform === 'win32' ? 'PowerShell' : '/bin/sh -lc') + ' 命令；支持 background / wait_ms 后台运行）、exec_output / exec_kill（取后台输出、终止任务）、read_file / list_directory / find_files / search_files（只读）、write_file / edit_file / apply_patch（仅工作空间可写）、web_fetch、clipboard_read / clipboard_write、process_list、view_image、launch_app、wait。');
+    const commonTools = isAndroid
+      ? '- 通用工具：exec_command（' + (process.platform === 'win32' ? 'PowerShell' : '/bin/sh -lc') + ' 命令；支持 background / wait_ms 后台运行）、exec_output / exec_kill（取后台输出、终止任务）、read_file / list_directory / find_files / search_files（只读）、write_file / edit_file / apply_patch（仅工作空间可写）、web_fetch、process_list、view_image、launch_app、wait（安卓无剪贴板工具）。'
+      : '- 通用工具：exec_command（' + (process.platform === 'win32' ? 'PowerShell' : '/bin/sh -lc') + ' 命令；支持 background / wait_ms 后台运行）、exec_output / exec_kill（取后台输出、终止任务）、read_file / list_directory / find_files / search_files（只读）、write_file / edit_file / apply_patch（仅工作空间可写）、web_fetch、clipboard_read / clipboard_write、process_list、view_image、launch_app、wait' + (process.platform === 'win32' ? '、powershell（多行 PowerShell 脚本，免引号转义）、start_program（启动程序并返回 PID）' : '') + '。';
+    lines.push(commonTools);
     lines.push(s.allowShell
       ? '- shell 已启用：exec_command 默认在工作空间执行，单条超时 ' + Math.round(s.shellTimeoutMs / 1000) + ' 秒。'
       : '- shell 已禁用：不要调用 exec_command。')
-    if (s.allowShell) lines.push('- 长命令不要死等：background=true 立即拿回任务 ID 继续做下一件事；或 wait_ms 限时等（到期自动转后台，不中断）。之后用 exec_output {job_id, wait_ms} 取增量输出，exec_kill 终止。');;
+    if (s.allowShell) lines.push('- 长命令不要死等：background=true 立即拿回任务 ID 继续做下一件事；或 wait_ms 限时等（到期自动转后台，不中断）。之后用 exec_output {job_id, wait_ms} 取增量输出，exec_kill 终止。');
+    if (s.allowShell && process.platform === 'win32') {
+      lines.push('- Windows shell 已修的坑：stdout/stderr 按 UTF-8 解码（中文不再乱码）、原生命令退出码会透传（node 的 exit 7 就是 7）、`>` / `>>` 写出的是 UTF-8（**带 BOM**）。需要无 BOM 的文本文件时：在 powershell 工具里用 `Write-Utf8File -Path <文件> -Text <文本>`，或 [IO.File]::WriteAllText(路径, 文本, (New-Object Text.UTF8Encoding($false)))；多行/带引号/中文注释的脚本优先用 powershell 工具，不要用 exec_command 硬转义。');
+    }
+    lines.push(s.allowDelete
+      ? '- 删除前需用户确认（已勾选）：删除文件/目录只能用 delete_path，每次删除都会弹卡片请用户确认（批准前不会动）。exec_command 里出现删除类写法（Remove-Item / del / rm / Clear-Content / fs.rm 等）会被直接拒绝。'
+      : '- 删除前无需确认（未勾选，默认）：delete_path 会直接移入工作空间回收站 .trash，不再逐次询问；删除仍限工作空间或已授权目录内，回收站 7 天内可恢复。exec_command 里出现删除类写法（Remove-Item / del / rm / Clear-Content / fs.rm 等）仍会被直接拒绝。');
     const grants = this.grantedPaths;
     lines.push(grants.length > 0
       ? '- 本会话额外可写目录（用户已授权）: ' + grants.join('、')
@@ -793,7 +936,7 @@ export class ToolExecutor {
   }
 
   /** 注册插件审计代理（由外层 HTTP/UI 实现“问用户一次”）。 */
-  setPluginAuditor(fn: ((request: PluginAuditRequest) => Promise<boolean>) | null): void {
+  setPluginAuditor(fn: ((request: PluginAuditRequest, signal?: AbortSignal) => Promise<boolean>) | null): void {
     this.pluginAuditor = fn;
   }
 
@@ -883,17 +1026,21 @@ export class ToolExecutor {
         case 'mouse_move': return await this.mouseMove(args);
         case 'mouse_click': return await this.mouseClick(args);
         case 'mouse_drag': return await this.mouseDrag(args);
+        case 'long_press': return await this.longPress(args);
         case 'scroll': return await this.scroll(args);
         case 'key_press': return await this.keyPress(args);
         case 'key_down': return await this.keyDown(args);
         case 'key_up': return await this.keyUp(args);
         case 'type_text': return await this.typeText(args);
         case 'ocr': return await this.ocr(args, signal);
+        case 'ui_snapshot': return await this.uiSnapshot(args);
+        case 'adb_shell': return await this.adbShellTool(args);
+      case 'app_list': return await this.appList(args);
         case 'read_file': return this.readFile(args);
         case 'list_directory': return this.listDirectory(args);
         case 'find_files': return this.findFiles(args, signal);
         case 'write_file': return this.writeFile(args);
-        case 'delete_path': return this.deletePath(args);
+        case 'delete_path': return await this.deletePath(args, signal);
         case 'update_work_record': return this.updateRecord(args);
         case 'read_work_record': return this.readRecord();
         case 'update_work_notes': return this.updateNotes(args);
@@ -928,10 +1075,13 @@ export class ToolExecutor {
         case 'clipboard_read': return await this.clipboardRead();
         case 'clipboard_write': return await this.clipboardWrite(args);
         case 'launch_app': return await this.launchApp(args);
+        case 'start_program': return await this.startProgram(args, signal);
+        case 'powershell': return await this.powershellTool(args, signal);
         case 'process_list': return await this.processList(args);
         case 'view_image': return this.viewImage(args);
-        case 'request_write_access': return await this.requestWriteAccess(args);
-        case 'request_read_access': return await this.requestReadAccess(args);
+        case 'request_write_access': return await this.requestWriteAccess(args, signal);
+        case 'request_read_access': return await this.requestReadAccess(args, signal);
+        case 'ask_user': return this.askUser(args);
         default: return await this.executePluginTool(name, args, signal);
       }
     } catch (e) {
@@ -975,7 +1125,7 @@ export class ToolExecutor {
         argsJson: safeJson(args),
         command: preview.command,
         dir: plugin.dir,
-      });
+      }, signal);
     } catch (e) {
       if (signal.aborted) throw e;
       return err('插件「' + label + '」审计流程出错，已拒绝执行：' + (e instanceof Error ? e.message : String(e)));
@@ -1087,7 +1237,8 @@ export class ToolExecutor {
       '。 操作坐标请使用客户区坐标 0..' + (this.targetInfo.width - 1) + ' / 0..' + (this.targetInfo.height - 1) +
       '，截图为缩放观察用。';
     if (!this.settings.sendScreenshots) {
-      return ok(text + '\n（当前会话不发送截图图像；请改用 ocr 读取画面文字，并结合窗口信息判断。）', '截图（未发送）');
+      return ok(text + '\n（设置「视觉与 OCR」里已关闭「把窗口截图发送给模型」：本次只返回文字与坐标，'
+        + '模型看不到画面。要看画面请打开该开关，或改用 ocr 读取画面文字。）', '截图（未发送）');
     }
     const b64 = shot.buffer.toString('base64');
     return { text, images: [b64], isError: false, display: '截图（JPEG ' + shot.width + 'x' + shot.height + '）' };
@@ -1139,7 +1290,8 @@ export class ToolExecutor {
       ' · 最小化=' + (shot.minimized ? '是' : '否') + '\n' +
       '坐标基准仍是该窗口客户区左上角 (0,0)；截图仅用于观察。';
     if (!this.settings.sendScreenshots) {
-      return ok(text + '\n（当前会话不发送截图图像；请改用 ocr 读取画面文字。）', '后台截图（未发送）');
+      return ok(text + '\n（设置「视觉与 OCR」里已关闭「把窗口截图发送给模型」：本次只返回文字与状态，'
+        + '模型看不到画面。要看画面请打开该开关，或改用 ocr 读取画面文字。）', '后台截图（未发送）');
     }
     return { text, images: [shot.buffer.toString('base64')], isError: false, display: '后台截图（JPEG ' + shot.width + 'x' + shot.height + '）' };
   }
@@ -1181,6 +1333,26 @@ export class ToolExecutor {
     const p2 = await this.toScreen(x2, y2);
     await this.native.request('mouse-drag', { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, button, steps }, 60_000);
     return ok('已从客户区 (' + x1 + ',' + y1 + ') 拖拽到 (' + x2 + ',' + y2 + ')。');
+  }
+
+  /** 长按：安卓走桥的 /longpress（ACTION_LONG_CLICK 优先、手势兜底），桌面复用 mouse-click + holdMs。 */
+  private async longPress(args: Record<string, unknown>): Promise<ToolResult> {
+    const missing = this.requireNative();
+    if (missing) return err(missing);
+    const x = asInt(args.x, 0), y = asInt(args.y, 0);
+    const duration = Math.min(5000, Math.max(400, asInt(args.duration_ms, 800)));
+    const p = await this.toScreen(x, y);
+    if (process.platform === 'android') {
+      const r = await this.native.request<{ ok?: boolean; mode?: string }>(
+        'long-press', { x: p.x, y: p.y, durationMs: duration }, 30_000);
+      if (!r || !r.ok) {
+        return err('长按未生效：(' + x + ',' + y + ') 处没有可长按的控件，手势也未完成' +
+          (r && r.mode ? '（mode=' + r.mode + '）' : '') + '。先用 ui_snapshot 确认坐标，或改用 mouse_click / mouse_drag。');
+      }
+      return ok('已在屏幕 (' + x + ',' + y + ') 长按 ' + duration + 'ms（方式：' + (r.mode || 'unknown') + '）。');
+    }
+    await this.native.request('mouse-click', { x: p.x, y: p.y, button: 'left', count: 1, holdMs: duration }, 30_000);
+    return ok('已在客户区 (' + x + ',' + y + ') 长按 ' + duration + 'ms。');
   }
 
   private async scroll(args: Record<string, unknown>): Promise<ToolResult> {
@@ -1231,8 +1403,134 @@ export class ToolExecutor {
     if (!text.length) return err('text 为空。');
     if (text.length > 4000) text = text.slice(0, 4000);
     const interval = Math.min(250, Math.max(0, asInt(args.interval_ms, 0)));
+    if (process.platform === 'android') {
+      // 手机端：/text 内部已带「无障碍三级 + 输入法」兵底，但无障碍没开时连桥都进不去，
+      // 所以失败后（或桥直接拒）再单走一次纯输入法通道，并把真实原因回给模型。
+      const bridge = this.native as unknown as {
+        typeText?: (v: string) => Promise<{ ok: boolean; mode: string; hint?: string }>;
+        imeCommit?: (v: string) => Promise<{ ok: boolean; mode: string; hint?: string }>;
+        imeStatus?: () => Promise<{ ready: boolean; current: boolean }>;
+      };
+      if (typeof bridge.typeText === 'function') {
+        let r = await bridge.typeText(text);
+        if (!r.ok && typeof bridge.imeCommit === 'function') {
+          const again = await bridge.imeCommit(text).catch(() => null);
+          if (again && again.ok) return ok('已输入 ' + text.length + ' 个字符（通道：输入法提交）。写入后 WebView 富文本可能短暂白屏重排，请等 2~3 秒用 ui_snapshot 回读确认；若 ui_snapshot 返回 0 个节点（重排中）不代表失败，可按 back 回列表页用条目摘要确认，不要重复写入。');
+          if (again && again.hint) r = { ...r, hint: again.hint, mode: again.mode || r.mode };
+        }
+        if (r.ok) {
+          // unverified 只代表「提交后无法自动回读校验」，内容其实已经提交进输入框；
+          // 若照字面回「已输入」而不加说明，模型会误判失败并重复写入（实测踩过）。
+          const mode = r.mode || '无障碍';
+          const note = /unverified/.test(mode)
+            ? '。通道是输入法提交，本次无法自动回读校验：WebView 富文本（如 Notesnook 正文）写入后会短暂白屏重排，请等 2~3 秒再用 ui_snapshot 回读确认，确认已出现就不要再写一遍；若 ui_snapshot 返回 0 个节点（重排中）不代表失败，按 back 回列表页用条目摘要确认'
+            : '';
+          return ok('已输入 ' + text.length + ' 个字符（通道：' + mode + '）' + note + '。');
+        }
+        let hint = r.hint || '';
+        if (!hint) {
+          const st = typeof bridge.imeStatus === 'function'
+            ? await bridge.imeStatus().catch(() => null)
+            : null;
+          hint = st && !st.current
+            ? '需要先把「ContinuousAgent 输入法」设为当前输入法：手机「设置 → 其他设置 → 键盘与输入法」（或 App 初始化页的「输入法」一行），然后 mouse_click 点一下输入框再重试。'
+            : '先 mouse_click 点一下目标输入框让它拿到焦点，再重试。';
+        }
+        return err('写入失败（' + (r.mode || 'unknown') + '）：' + hint);
+      }
+    }
     await this.native.request('type', { text, intervalMs: interval }, 120_000);
     return ok('已输入 ' + text.length + ' 个字符。');
+  }
+
+  /**
+   * Android 专属：真正的 adb 通道。
+   *
+   * App 自己的 uid 既没有 INJECT_EVENTS 也没有 READ_FRAME_BUFFER，
+   * `input` / `screencap` 这类命令只有 adb shell 身份才跑得起来；
+   * 通道不通时把原因原文丢给模型，避免它反复重试。
+   */
+  private async adbShellTool(args: Record<string, unknown>): Promise<ToolResult> {
+    if (process.platform !== 'android') {
+      return err('adb_shell 只在安卓端可用；桌面上直接用 exec_command。');
+    }
+    const missing = this.requireNative();
+    if (missing) return err(missing);
+    const command = asString(args.command) || '';
+    if (!command.trim()) return err('command 为空。');
+    const timeout = Math.min(120_000, Math.max(1000, asInt(args.timeout_ms, 15_000)));
+    const bridge = this.native as unknown as {
+      adbShell?: (c: string, t: number) => Promise<string>;
+    };
+    if (typeof bridge.adbShell !== 'function') {
+      return err('当前构建没有 adb 通道（原生桥不支持 /adb/shell），请更新 App。');
+    }
+    try {
+      const out = await bridge.adbShell(command, timeout);
+      const text = out.trim();
+      return ok(text.length ? text : '（命令成功，无输出）');
+    } catch (e) {
+      return err('adb 通道执行失败：' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  /**
+   * Android 专属：无障碍控件树。它是手机上「看界面」的一等公民——
+   * 文字与坐标都是系统给的（不是 OCR 猜的），还能直接给出可点击中心点。
+   */
+  private async uiSnapshot(args: Record<string, unknown>): Promise<ToolResult> {
+    const max = Math.min(400, Math.max(20, asInt(args.max_nodes, 200)));
+    const onlyClickable = asBool(args.only_clickable, false);
+    let snap: Awaited<ReturnType<NativeBridge['uiSnapshot']>>;
+    try {
+      snap = await this.native.uiSnapshot(max);
+    } catch (e) {
+      return err(e instanceof Error ? e.message : String(e));
+    }
+    const shortCls = (v: string): string => {
+      const s = String(v || '');
+      if (!s) return 'View';
+      const tail = s.split('.').pop() || s;
+      return tail.replace(/\$.*$/, '') || tail;
+    };
+    const shortId = (v: string): string => {
+      const s = String(v || '');
+      const tail = s.split('/').pop() || s;
+      return tail.replace(/^.*:/, '');
+    };
+    const nodes = (snap.nodes || []).filter((n) => {
+      if (onlyClickable && !n.clickable) return false;
+      return !!(n.text || n.desc || n.id || n.clickable || n.editable || n.scrollable);
+    });
+    if (nodes.length === 0) {
+      return ok('控件树里没有可用节点：可能无障碍服务未开启，或当前界面是自绘视图（Flutter / 游戏 / WebView 画布）。\n'
+        + '这类界面拿不到控件，请改用 screenshot 让模型直接看画面，再按屏幕像素点击。', '控件树为空');
+    }
+    const shown = nodes.slice(0, max);
+    const lines: string[] = [];
+    lines.push('界面控件树（包 ' + (snap.package || '?') + '，原始 ' + snap.nodeCount + ' 个节点，下面列 ' + shown.length + ' 个'
+      + (snap.truncated || nodes.length > shown.length ? '（已省略）' : '') + '）：');
+    for (let i = 0; i < shown.length; i++) {
+      const n = shown[i]!;
+      const b = Array.isArray(n.bounds) && n.bounds.length === 4 ? n.bounds : [0, 0, 0, 0];
+      const x1 = Math.round(Number(b[0]) || 0), y1 = Math.round(Number(b[1]) || 0);
+      const x2 = Math.round(Number(b[2]) || 0), y2 = Math.round(Number(b[3]) || 0);
+      const cx = Math.round((x1 + x2) / 2), cy = Math.round((y1 + y2) / 2);
+      const flags: string[] = [];
+      if (n.clickable) flags.push('可点');
+      if (n.editable) flags.push('可输入');
+      if (n.scrollable) flags.push('可滚动');
+      if (n.checked) flags.push('已勾选');
+      if (n.enabled === false) flags.push('禁用');
+      const label = (n.text || n.desc || '').replace(/\s+/g, ' ').trim();
+      const rid = n.id ? shortId(n.id) : '';
+      lines.push('#' + (i + 1) + ' ' + shortCls(n.cls) + (rid ? '#' + rid : '') +
+        (flags.length ? ' [' + flags.join('/') + ']' : '') +
+        ' 中心(' + cx + ',' + cy + ') 区域' + (x2 - x1) + 'x' + (y2 - y1) +
+        (label ? ' 「' + truncate(label, 60) + '」' : ''));
+    }
+    lines.push('坐标是屏幕像素：点某个控件就 mouse_click(x=中心X, y=中心Y)；长按传 hold_ms≥600；滑动用 mouse_drag。');
+    return ok(lines.join('\n'), '控件树 ' + snap.nodeCount + ' 个节点');
   }
 
   private async ocr(args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
@@ -1436,18 +1734,41 @@ export class ToolExecutor {
     return ok('已写入 ' + p + '（' + content.length + ' 字符）' + backupNote + '。', '写入 ' + path.basename(p));
   }
 
-  private deletePath(args: Record<string, unknown>): ToolResult {
+  /**
+   * 删除工作空间内的文件/目录（移入工作空间 .trash 回收站）。
+   * 闸门一：路径可写、不是工作空间根目录、目标存在，任一不满足都不删。
+   * 闸门二：设置 allowDelete = true 表示「删除前需用户确认」，此时必须经用户批准才删，
+   * 没有确认通道时宁可报错；默认（false）表示不需要确认，直接移入回收站。
+   */
+  private async deletePath(args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
     const p = normalizePath(asString(args.path) || '');
     if (!p) return err('缺少 path。');
     if (!this.isWritable(p)) return err('拒绝删除：目标不在工作空间或已授权目录内。确需删除时先调用 request_write_access 申请。');
     const ws = path.resolve(this.settings.workspacePath);
     if (path.resolve(p).toLowerCase() === ws.toLowerCase()) return err('拒绝删除工作空间根目录。');
     if (!fs.existsSync(p)) return err('目标不存在。');
+    // 勾选了「删除前需用户确认」：必须经用户批准才删，没有确认通道时宁可报错。
+    if (this.settings.allowDelete) {
+      if (!this.broker) {
+        return err('删除需要用户在界面上确认（设置里已勾选「删除前需用户确认」），但当前没有可用的确认通道（页面未连接）。请让用户打开界面后重试，或取消勾选「删除前需用户确认」。');
+      }
+      let isDir = false;
+      try { isDir = fs.statSync(p).isDirectory(); } catch { isDir = false; }
+      const reason = (isDir ? '目录' : '文件') + '将被移入工作空间回收站（.trash），7 天内可恢复。';
+      const granted = await this.broker.ask(p, reason, 'delete', signal);
+      if (!granted) {
+        return err('用户未批准删除：' + p + '。不要反复重试，也不要用 exec_command 绕过；如确需删除，请在正文里说明用途并等用户授权。');
+      }
+    }
     const trash = path.join(ws, '.trash');
     ensureDir(trash);
     const name = path.basename(p.replace(/[\\/]+$/, ''));
     const dest = path.join(trash, stamp() + '_' + name);
-    fs.renameSync(p, dest);
+    try {
+      fs.renameSync(p, dest);
+    } catch (e) {
+      return err('删除失败：' + (e instanceof Error ? e.message : String(e)));
+    }
     return ok('已移入工作空间回收站: ' + dest + '（可在 7 天内恢复）', '移至回收站 ' + name);
   }
 
@@ -1920,6 +2241,12 @@ export class ToolExecutor {
     }
     const command = (asString(args.command) || '').trim();
     if (!command) return err('command 不能为空');
+    const delHit = detectDeleteCommand(command);
+    if (delHit) {
+      return err(
+        '拒绝执行：命令包含删除类操作（' + delHit + '）。删除文件/目录必须走 delete_path 工具（在 设置 → 工具权限 可勾选「删除前需用户确认」，勾选后每次都会请你确认）；用 exec_command 绕过删除的行为一律被拒绝。如需删除，请改用 delete_path；如需用户手动删除，请在正文说明。',
+      );
+    }
     const cwdRaw = asString(args.cwd);
     const cwd = cwdRaw && cwdRaw.trim() ? normalizePath(cwdRaw) : this.settings.workspacePath;
     if (!fs.existsSync(cwd)) return err('工作目录不存在: ' + cwd);
@@ -1937,7 +2264,8 @@ export class ToolExecutor {
     const win = process.platform === 'win32';
     const proc = new Proc(
       win ? 'powershell.exe' : '/bin/sh',
-      win ? ['-NoProfile', '-NonInteractive', '-Command', command] : ['-lc', command],
+      // Windows 侧统一包一层修复：中文输出编码 + 原生命令退出码透传 + `>` 重定向编码
+      win ? ['-NoProfile', '-NonInteractive', '-Command', psWrap(command)] : ['-lc', command],
       { cwd, timeoutMs: timeout, signal: background ? undefined : signal },
     );
     const job = this.registerJob(command, cwd, proc);
@@ -2231,7 +2559,7 @@ export class ToolExecutor {
 
   private async clipboardRead(): Promise<ToolResult> {
     if (process.platform !== 'win32') return err('剪贴板工具仅支持 Windows');
-    const res = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-Clipboard -Raw'], { timeoutMs: 15_000 });
+    const res = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psPrefix('Get-Clipboard -Raw')], { timeoutMs: 15_000 });
     if (res.code !== 0) return err('读取剪贴板失败: ' + (res.stderr.trim() || res.stdout.trim()));
     const value = res.stdout.replace(/\r\n$/, '');
     return ok(value.trim() ? truncate(value, 100_000) : '（剪贴板为空）');
@@ -2243,7 +2571,7 @@ export class ToolExecutor {
     if (!text) return err('text 不能为空');
     const res = await runProcess(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', '$in = [Console]::In.ReadToEnd(); Set-Clipboard -Value $in'],
+      ['-NoProfile', '-NonInteractive', '-Command', psPrefix('$in = [Console]::In.ReadToEnd(); Set-Clipboard -Value $in')],
       { timeoutMs: 15_000, stdin: text },
     );
     if (res.code !== 0) return err('写入剪贴板失败: ' + (res.stderr.trim() || res.stdout.trim()));
@@ -2257,13 +2585,14 @@ export class ToolExecutor {
     const target = (asString(args.target) || '').trim();
     if (!target) return err('target 不能为空（可执行文件、文档或 URL）');
     const extra = asString(args.args) || '';
+    if (process.platform === 'android') return await this.launchAndroidApp(target);
     const cwdRaw = asString(args.cwd);
     const cwd = cwdRaw && cwdRaw.trim() ? normalizePath(cwdRaw) : this.settings.workspacePath;
     if (process.platform === 'win32') {
       const ps = 'Start-Process -FilePath ' + psQuote(target) +
         (extra ? ' -ArgumentList ' + psQuote(extra) : '') +
         (fs.existsSync(cwd) ? ' -WorkingDirectory ' + psQuote(cwd) : '');
-      const res = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeoutMs: 20_000 });
+      const res = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psPrefix(ps)], { timeoutMs: 20_000 });
       if (res.code !== 0) return err('启动失败: ' + (res.stderr.trim() || res.stdout.trim()));
       return ok('已启动: ' + target + (extra ? ' ' + extra : ''));
     }
@@ -2271,8 +2600,177 @@ export class ToolExecutor {
     return res.code === 0 ? ok('已启动: ' + target) : err('启动失败: ' + (res.stderr.trim() || 'exit ' + res.code));
   }
 
+  /**
+   * 执行一段多行 PowerShell 脚本（Windows）。
+   * 与 exec_command 的分工：exec_command 是「一条命令」，要过一遍 shell 的引号转义；
+   * 本工具把脚本原样写到临时 .ps1（UTF-8 带 BOM，PS 5.1 才认中文）再用 -File 执行，
+   * 多行 / 引号 / 中文注释都不需要转义，末尾统一透传原生命令退出码。
+   */
+  private async powershellTool(args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
+    if (process.platform !== 'win32') {
+      return err('powershell 工具仅支持 Windows；当前平台请用 exec_command（/bin/sh -lc）。');
+    }
+    if (!this.settings.allowShell) {
+      return err('shell 工具已被禁用：设置 → 工具权限 → 允许执行命令 打开后再试。');
+    }
+    const script = (asString(args.script) || '').trim();
+    if (!script) return err('script 不能为空（要执行的 PowerShell 脚本，可多行）');
+    const delHit = detectDeleteCommand(script);
+    if (delHit) {
+      return err('拒绝执行：脚本包含删除类操作（' + delHit + '）。删除文件/目录必须走 delete_path 工具；用 shell 绕过删除的行为一律被拒绝。');
+    }
+    const cwdRaw = asString(args.cwd);
+    const cwd = cwdRaw && cwdRaw.trim() ? normalizePath(cwdRaw) : this.settings.workspacePath;
+    if (!fs.existsSync(cwd)) return err('工作目录不存在: ' + cwd);
+    const timeout = Math.min(1_800_000, Math.max(1000, asInt(args.timeout_ms, this.settings.shellTimeoutMs)));
+    const argsRaw = asString(args.args);
+    const scriptArgs = Array.isArray(args.args)
+      ? (args.args as unknown[]).map((v) => String(v))
+      : argsRaw && argsRaw.trim() ? [argsRaw] : [];
+
+    const dir = path.join(os.tmpdir(), 'continuousagent-ps');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'ps-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) + '.ps1');
+    // BOM 不能省：PS 5.1 会把无 BOM 的 UTF-8 按 ANSI 解码，中文变乱码、多字节序列还可能吃掉引号并静默跑偏
+    fs.writeFileSync(file, '\uFEFF' + PS_PRELUDE + PS_HELPER_FUNCS + script + PS_EXIT_TAIL, 'utf8');
+    try {
+      const res = await runProcess(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file, ...scriptArgs],
+        { cwd, timeoutMs: timeout, signal },
+      );
+      const out = this.foregroundResult(res, cwd);
+      return {
+        text: out.text + '\n脚本: ' + file + '\n（脚本里可直接调 Write-Utf8File -Path <文件> -Text <文本> 写无 BOM 的 UTF-8）',
+        isError: out.isError,
+      };
+    } finally {
+      try {
+        fs.unlinkSync(file);
+      } catch {
+        /* 临时脚本删不掉不影响结果 */
+      }
+    }
+  }
+
+  /**
+   * 启动程序并拿回 PID（Start-Process -PassThru）。
+   * 与 launch_app 的分工：launch_app 只保证「起来了」（参数按单个字符串透传）；
+   * 本工具逐项传参数（含空格的自动加引号）、返回 PID 供后续判断，wait=true 时等它结束并返回退出码。
+   */
+  private async startProgram(args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
+    if (process.platform !== 'win32') {
+      return err('start_program 工具仅支持 Windows；当前平台请用 launch_app，或 exec_command 里把命令放后台。');
+    }
+    if (!this.settings.allowLaunch) {
+      return err('启动程序已被禁用：设置 → 工具权限 → 允许启动程序 打开后再试。');
+    }
+    const target = (asString(args.target) || '').trim();
+    if (!target) return err('target 不能为空（可执行文件、文档或 URL）');
+    const argsRaw = asString(args.args);
+    const rawArgs = Array.isArray(args.args)
+      ? (args.args as unknown[]).map((v) => String(v))
+      : argsRaw && argsRaw.trim() ? [argsRaw] : [];
+    const cwdRaw = asString(args.cwd);
+    const cwd = cwdRaw && cwdRaw.trim() ? normalizePath(cwdRaw) : this.settings.workspacePath;
+    const wait = asBool(args.wait, false);
+    const timeout = Math.min(1_800_000, Math.max(1000, asInt(args.timeout_ms, wait ? 300_000 : 60_000)));
+    // Start-Process 的 -ArgumentList 会把数组用空格拼成一条命令行，含空格的参数必须自己带引号
+    const quoted = rawArgs.map((a) => (/[\s"]/.test(a) ? '"' + a.replace(/"/g, '\\"') + '"' : a));
+    const lines = [
+      "$ErrorActionPreference='Stop'",
+      '$p = Start-Process -FilePath ' + psQuote(target) +
+        (quoted.length ? ' -ArgumentList @(' + quoted.map(psQuote).join(',') + ')' : '') +
+        (fs.existsSync(cwd) ? ' -WorkingDirectory ' + psQuote(cwd) : '') +
+        ' -PassThru',
+      "Write-Output ('pid=' + $p.Id)",
+    ];
+    if (wait) {
+      lines.push('$p.WaitForExit()');
+      lines.push("Write-Output ('exit=' + $p.ExitCode)");
+    }
+    const res = await runProcess(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psPrefix(lines.join('\r\n'))],
+      { timeoutMs: timeout, signal },
+    );
+    const out = res.stdout.trim();
+    if (res.code !== 0 || !/pid=(\d+)/.test(out)) {
+      return err('启动失败: ' + (res.stderr.trim() || out || 'exit ' + res.code));
+    }
+    const pid = /pid=(\d+)/.exec(out)?.[1] || '';
+    const exitMatch = /exit=(-?\d+)/.exec(out);
+    return ok(
+      '已启动: ' + target + (rawArgs.length ? ' ' + rawArgs.join(' ') : '') +
+        '\nPID: ' + pid +
+        (wait && exitMatch ? '\n已等待退出，退出码: ' + exitMatch[1] : '\n（未等待退出；需要等它结束就传 wait=true）') +
+        (res.stderr.trim() ? '\n--- stderr ---\n' + truncate(res.stderr.trim(), 4000) : ''),
+      wait ? '启动并等待 · PID ' + pid : '启动程序 · PID ' + pid,
+    );
+  }
+
+  /**
+   * 安卓启动应用：手机没有「可执行文件路径」，target 只能是包名或应用名。
+   * 应用名先经 app_list 模糊匹配；命中多个时**不自动挑**（避免误启动），把候选还给模型重选。
+   */
+  private async launchAndroidApp(target: string): Promise<ToolResult> {
+    if (/^https?:\/\//i.test(target)) {
+      return err('手机上 launch_app 不能直接开网址：需要网页内容用 web_fetch；需要浏览器界面就先 launch_app 浏览器包名。');
+    }
+    const looksPackage = /^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/i.test(target);
+    let pkg = target;
+    if (!looksPackage) {
+      try {
+        const res = await this.native.listApps(target, 20);
+        if (!res.apps.length) {
+          return err('没找到名称含「' + target + '」的可启动应用：先调 app_list {filter:"' + target + '"} 确认真实包名。');
+        }
+        if (res.apps.length > 1) {
+          const cand = res.apps.slice(0, 10).map((a) => a.label + ' — ' + a.package).join('\n');
+          return err('「' + target + '」匹配到 ' + res.apps.length + ' 个应用，请改用包名重试：\n' + cand);
+        }
+        pkg = res.apps[0].package;
+      } catch (e) {
+        return err('解析应用名失败: ' + (e instanceof Error ? e.message : String(e)));
+      }
+    }
+    try {
+      const res = await this.native.launchApp(pkg);
+      return ok('已启动应用：' + pkg + (res.activity ? '（' + res.activity + '）' : '') +
+        '\n下一步用 ui_snapshot 确认界面已到前台，再开始点按 / 输入。', 'launch_app');
+    } catch (e) {
+      return err('启动失败: ' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  /** 安卓专属：列出可启动应用，让模型拿到准确包名（而不是凭记忆猜）。 */
+  private async appList(args: Record<string, unknown>): Promise<ToolResult> {
+    if (process.platform !== 'android') {
+      return err('app_list 只在安卓端可用；桌面上请用 process_list / list_windows。');
+    }
+    const filter = (asString(args.filter) || '').trim();
+    const max = Math.min(200, Math.max(1, Number(args.max) || 40));
+    try {
+      const res = await this.native.listApps(filter, max);
+      if (!res.apps.length) {
+        return ok('没有匹配「' + filter + '」的可启动应用（filter 留空可列出全部）。', '未找到应用');
+      }
+      const rows = res.apps.map((a, i) => (i + 1) + '. ' + (a.label || '(无名称)') + ' — ' + a.package);
+      const head = '可启动应用 ' + res.apps.length + ' 个' +
+        (res.matched > res.apps.length ? '（共匹配 ' + res.matched + ' 个，已截断到 ' + max + '）' : '') + '：';
+      return ok(head + '\n' + rows.join('\n') + '\n启动用 launch_app {target:"<包名>"}。', 'app_list');
+    } catch (e) {
+      return err('读取应用列表失败: ' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
   private async processList(args: Record<string, unknown>): Promise<ToolResult> {
     const filter = (asString(args.filter) || '').trim();
+    if (process.platform === 'android') {
+      // 手机上是 toybox ps：没有 -eo，用 -A -o PID,NAME 再 grep 过滤
+      const res = await runProcess('/bin/sh', ['-c', 'ps -A -o PID,NAME' + (filter ? ' | grep -i ' + psQuote(filter) : '')], { timeoutMs: 15_000 });
+      return ok(truncate(res.stdout.trim() || '（无结果）', 100_000), 'process_list');
+    }
     if (process.platform !== 'win32') {
       const res = await runProcess('/bin/sh', ['-c', 'ps -eo pid,comm ' + (filter ? '| grep -i ' + psQuote(filter) : '')], { timeoutMs: 15_000 });
       return ok(truncate(res.stdout.trim() || '（无结果）', 100_000));
@@ -2283,13 +2781,13 @@ export class ToolExecutor {
     const ps = 'Get-Process ' + where +
       '| Sort-Object ProcessName | Select-Object -First 120 Id,ProcessName,MainWindowTitle ' +
       '| Format-Table -AutoSize | Out-String -Width 200';
-    const res = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeoutMs: 20_000 });
+    const res = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psPrefix(ps)], { timeoutMs: 20_000 });
     if (res.code !== 0) return err('枚举进程失败: ' + (res.stderr.trim() || res.stdout.trim()));
     return ok(truncate(res.stdout.trim() || '（无结果）', 100_000), 'process_list');
   }
 
   /** 申请工作空间外的可写目录：用户在对话里确认一次，本会话内该目录（含子目录）即可写。 */
-  private async requestWriteAccess(args: Record<string, unknown>): Promise<ToolResult> {
+  private async requestWriteAccess(args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
     const raw = asString(args.path) || '';
     if (!raw.trim()) return err('path 不能为空');
     const target = normalizePath(raw);
@@ -2301,7 +2799,7 @@ export class ToolExecutor {
     if (!this.broker) return err('当前没有可用的授权交互（浏览器未连接）。请用户在设置里添加白名单目录。');
     if (!fs.existsSync(target)) return err('路径不存在，无法授权: ' + target);
     const reason = asString(args.reason) || '';
-    const granted = await this.broker.ask(target, reason, 'write');
+    const granted = await this.broker.ask(target, reason, 'write', signal);
     if (!granted) {
       return err('用户拒绝了对该路径的写权限：' + target + '。不要反复重试，改为在正文说明需要用户手动放行。');
     }
@@ -2311,7 +2809,7 @@ export class ToolExecutor {
   }
 
   /** 申请工作空间外的可读路径（仅严格读取模式生效）：用户确认一次，本会话内该路径（含子目录）即可读。 */
-  private async requestReadAccess(args: Record<string, unknown>): Promise<ToolResult> {
+  private async requestReadAccess(args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
     if (!this.settings.strictReadMode) {
       return ok('当前未开启「读取申请（严格模式）」，读取工作空间外的路径无需申请，可直接调用 read_file / list_directory 等。');
     }
@@ -2325,13 +2823,62 @@ export class ToolExecutor {
     if (!this.broker) return err('当前没有可用的授权交互（浏览器未连接）。请用户在设置里添加可读白名单目录。');
     if (!fs.existsSync(target)) return err('路径不存在，无法授权: ' + target);
     const reason = asString(args.reason) || '';
-    const granted = await this.broker.ask(target, reason, 'read');
+    const granted = await this.broker.ask(target, reason, 'read', signal);
     if (!granted) {
       return err('用户拒绝了对该路径的读权限：' + target + '。不要反复重试，改为在正文说明需要用户手动放行。');
     }
     this.addReadGrant(target);
     return ok('已获得读权限（本会话有效，含子目录）：' + target +
       '。现在可以用 read_file / list_directory / find_files / search_files / view_image 读取它。', '已授权读取 ' + target);
+  }
+
+  /**
+   * 让用户从几个候选里选一个（或自己填）。选项**登记后立即返回**（不阻塞本轮）：
+   * 问题与候选展示在聊天输入框上方的选择面板里，用户点选后由服务端自动带着选择开启新一轮。
+   * 没有界面可展示时明确告知模型改用正文提问，绝不让模型干等。
+   */
+  private askUser(args: Record<string, unknown>): ToolResult {
+    const question = (asString(args.question) || '').trim();
+    if (!question) return err('question 不能为空：请把要用户回答的问题写清楚');
+    if (question.length > ASK_USER_MAX_QUESTION) {
+      return err('question 太长（上限 ' + ASK_USER_MAX_QUESTION + ' 字符），请精简后重试');
+    }
+    const parsed = normalizeChoiceOptions(args.options);
+    if (parsed.error) return err(parsed.error);
+    const multiple = asBool(args.allow_multiple, false);
+    const allowCustom = args.allow_custom === undefined ? true : asBool(args.allow_custom, true);
+    const rawKeep = asInt(args.timeout_ms, ASK_USER_DEFAULT_TIMEOUT_MS);
+    const keepMs = Math.min(ASK_USER_MAX_TIMEOUT_MS, Math.max(ASK_USER_MIN_TIMEOUT_MS, rawKeep));
+    if (!this.choiceBroker) {
+      return err('当前没有可用的界面来展示选项（浏览器未连接）。请直接在正文里把选项列给用户，不要反复重试。');
+    }
+    let answer: ChoiceAnswer;
+    try {
+      answer = this.choiceBroker.ask({ question, options: parsed.options, multiple, allowCustom, timeoutMs: keepMs });
+    } catch (e) {
+      return err('展示选项失败：' + (e instanceof Error ? e.message : String(e)));
+    }
+    if (answer.status !== 'pending') {
+      // 兜底：非阻塞实现只回 pending；若外层将来改回「已经拿到答案」，这里也要如实回传。
+      const picked = answer.selected.map((o) => o.label).filter((x) => !!x);
+      const custom = (answer.custom || '').trim();
+      const lines: string[] = [];
+      if (picked.length > 0) lines.push('选项：' + picked.join('、'));
+      if (custom) lines.push('用户补充：' + custom);
+      if (lines.length === 0) return ok('用户没有选择任何选项。请按最稳妥的默认方案继续，或在正文里说明。');
+      return ok('用户的选择结果——' + lines.join('；') + '\n请直接按这个选择继续，不要再追问同一个问题。',
+        picked.length > 0 ? '已选择 ' + picked.join('、') : '用户填写了自定义内容');
+    }
+    const labels = parsed.options.map((o) => o.label).join(' / ');
+    return ok(
+      '选项已登记：界面会在聊天输入框**上方**弹出选择面板（工具立即返回，不阻塞本轮运行）。\n' +
+      '- 问题：' + question.slice(0, 80) + '\n' +
+      '- 候选：' + labels + '（' + (multiple ? '可多选' : '单选') + (allowCustom ? '，也可自己填写' : '') +
+      '；保留 ' + Math.round(keepMs / 60000) + ' 分钟）\n' +
+      '现在请**立刻结束本轮**：不要重复调用 ask_user 问同一件事，也不要替用户做选择。' +
+      '用户点选后会自动带着选择开启新一轮，你那时再继续执行。',
+      '等待用户选择',
+    );
   }
 
   private viewImage(args: Record<string, unknown>): ToolResult {
@@ -2349,8 +2896,15 @@ export class ToolExecutor {
     const st = fs.statSync(file);
     if (st.size > 8_000_000) return err('图片过大（>8MB）: ' + st.size + ' 字节');
     const b64 = fs.readFileSync(file).toString('base64');
+    // 真实格式以魔数为准：扩展名与客户端声明都可能是错的，贴错标签会让服务商 400 掉整轮请求
+    const realMime = sniffImageMime(b64) || mime;
+    const deliverable = isDeliverableImage(b64);
     return {
-      text: '已载入图片: ' + file + '（' + mime + ', ' + st.size + ' 字节）',
+      text: '已载入图片: ' + file + '（' + realMime + ', ' + st.size + ' 字节）'
+        + (deliverable
+          ? '\n图像已随本条工具结果一起发送，可直接查看。'
+          : '\n注意：该格式（' + realMime + '）不被服务商支持（只接受 PNG/JPEG），图片**不会**随请求发送；'
+            + '如需分析画面，请先用其它方式把它转成 PNG 或 JPEG 再传入。'),
       images: [b64],
       isError: false,
       display: path.basename(file),
@@ -2386,6 +2940,54 @@ export class ToolExecutor {
   }
 }
 
+/** ask_user（让用户选选项）的参数边界：问题/选项长度与「选项保留时长」（不再阻塞等待） */
+const ASK_USER_MAX_QUESTION = 2000;
+const ASK_USER_MAX_LABEL = 120;
+const ASK_USER_MAX_DESC = 300;
+const ASK_USER_DEFAULT_TIMEOUT_MS = 1_800_000; // 30 分钟
+const ASK_USER_MIN_TIMEOUT_MS = 600_000; // 10 分钟：太短会让面板秒级失效
+const ASK_USER_MAX_TIMEOUT_MS = 86_400_000; // 24 小时
+
+/** 把模型给的 options 归一成 {label, value?, description?} 列表，顺便做完所有校验 */
+function normalizeChoiceOptions(raw: unknown): { options: ChoiceOption[]; error?: string } {
+  if (!Array.isArray(raw)) {
+    return { options: [], error: 'options 必须是数组：每项是一个选项（字符串，或 {label, description} 对象）' };
+  }
+  if (raw.length < 2) {
+    return { options: [], error: 'options 至少要有 2 个候选（只有一种做法时不必问用户，直接做）' };
+  }
+  if (raw.length > 8) {
+    return { options: [], error: 'options 最多 8 个，请合并或精简后再问' };
+  }
+  const options: ChoiceOption[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    let label = '';
+    let value: string | undefined;
+    let description: string | undefined;
+    if (typeof item === 'string') {
+      label = item.trim();
+    } else if (item && typeof item === 'object') {
+      const o = item as Record<string, unknown>;
+      label = (asString(o.label) || asString(o.text) || '').trim();
+      value = (asString(o.value) || '').trim() || undefined;
+      description = (asString(o.description) || '').trim() || undefined;
+    }
+    if (!label) return { options: [], error: 'options 里有空选项：每项都要有 label（显示给用户的文本）' };
+    if (label.length > ASK_USER_MAX_LABEL) {
+      return { options: [], error: '选项「' + label.slice(0, 20) + '…」太长（上限 ' + ASK_USER_MAX_LABEL + ' 字符）' };
+    }
+    const key = label.toLowerCase();
+    if (seen.has(key)) return { options: [], error: 'options 里有重复选项「' + label + '」，请合并重复项' };
+    seen.add(key);
+    const opt: ChoiceOption = { label };
+    if (value) opt.value = value;
+    if (description) opt.description = description.slice(0, ASK_USER_MAX_DESC);
+    options.push(opt);
+  }
+  return { options };
+}
+
 function simpleGlob(pattern: string): (name: string) => boolean {
   if (!pattern || pattern === '*') return () => true;
   const escaped = pattern.replace(/[.+^${\}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
@@ -2393,7 +2995,7 @@ function simpleGlob(pattern: string): (name: string) => boolean {
   return (name: string) => re.test(name);
 }
 
-export function buildToolCatalog(): ToolSpec[] {
+export function buildToolCatalog(platform: NodeJS.Platform = process.platform): ToolSpec[] {
   const S = (description: string) => ({ type: 'string', description });
   const I = (description: string) => ({ type: 'integer', description });
   const B = (description: string) => ({ type: 'boolean', description });
@@ -2406,7 +3008,7 @@ export function buildToolCatalog(): ToolSpec[] {
     },
   });
 
-  return [
+  const all: ToolSpec[] = [
     tool('list_windows', '列出当前所有可见的顶层窗口（含 PID、进程名、标题、客户区尺寸）。用于定位目标应用窗口。', {}),
     tool('select_window', '选择并激活目标窗口。之后所有坐标都相对该窗口客户区；等价旧名 select_game_window。', {
       pid: I('目标进程 ID（推荐）'),
@@ -2437,6 +3039,10 @@ export function buildToolCatalog(): ToolSpec[] {
       button: S('left / right / middle'),
       steps: I('插值步数，默认 24'),
     }, ['x1', 'y1', 'x2', 'y2']),
+    tool('long_press', '在坐标处按住不放（长按），用于触发长按菜单、进入编辑态、长按后拖动等。安卓走系统长按动作、命中不到控件才用真实手势；桌面等价于按住左键 duration_ms。', {
+      x: I('X 坐标'), y: I('Y 坐标'),
+      duration_ms: I('按住毫秒数，默认 800（400~5000）'),
+    }, ['x', 'y']),
     tool('scroll', '滚动鼠标滚轮，可指定客户区位置。', {
       x: I('客户区 X（可选）'), y: I('客户区 Y（可选）'),
       delta: I('滚轮格数，正数向上/向右'),
@@ -2461,6 +3067,18 @@ export function buildToolCatalog(): ToolSpec[] {
       width: I('区域宽'), height: I('区域高'),
       language: S('OCR 语言，如 zh-Hans、en-US'),
     }),
+    tool('ui_snapshot', '（Android 专属）读取当前界面的控件树：每个节点的文字、控件类型、是否可点击/可输入/可滚动，以及屏幕像素 bounds 与可点击中心点。手机上「看界面/找按钮/算点击坐标」优先用它，比 OCR 准（文字与坐标由系统提供）。', {
+      max_nodes: I('最多返回多少个节点，默认 200（上限 400）'),
+      only_clickable: B('只看可点击的控件'),
+    }),
+    tool('adb_shell', '（Android 专属）通过 adb 协议在手机上执行一条 shell：input tap/swipe/text/keyevent、screencap、uiautomator dump、dumpsys、logcat 等都走这里，返回 stdout+stderr。需要 adbd 已在 127.0.0.1:5555 监听且已授权；通道未通时改用无障碍工具（ui_snapshot / mouse_click）。', {
+      command: S('要执行的 shell 命令，例如 input keyevent KEYCODE_HOME'),
+      timeout_ms: I('超时毫秒，默认 15000（上限 120000）'),
+    }, ['command']),
+    tool('app_list', '（Android 专属）列出手机里可启动的应用（名称 + 包名），可按关键字过滤。启动 App 前先用它拿准确包名，不要凭记忆猜包名。', {
+      filter: S('关键字（匹配应用名称或包名，大小写不敏感；留空列出全部）'),
+      max: I('最多返回多少个，默认 40（上限 200）'),
+    }),
     tool('read_file', '读取本机任意文件（只读）。文本返回内容；单次最多 max_bytes 字节（默认 262144，上限 1048576），超出时返回前一段并在末尾给出剩余字节与续读用的 offset，按提示继续调用即可读完大文件；二进制/存档可设 as_base64=true 读取原始字节。', {
       path: S('文件绝对路径'),
       max_bytes: I('单次最多读取字节数，默认 262144，上限 1048576'),
@@ -2480,10 +3098,10 @@ export function buildToolCatalog(): ToolSpec[] {
       path: S('工作空间内的绝对路径'),
       content: S('完整文本内容'),
     }, ['path', 'content']),
-    tool('delete_path', '删除工作空间内的文件/目录（移入工作空间 .trash 回收站）。', {
+    tool('delete_path', '删除工作空间内的文件/目录（移入工作空间 .trash 回收站）。默认直接移入回收站、不打扰用户；若设置里勾选了“删除前需用户确认”，每次删除都会在对话里弹卡片等你确认。任何绕过本工具的删除命令都会被拒绝。', {
       path: S('工作空间内的绝对路径'),
     }, ['path']),
-    tool('update_work_record', '整份覆盖更新工作记录 Markdown。必须包含：任务目标、任务计划、当前进度、关键环境、已改动文件、待办、决策与风险。任务开头先写「任务计划」（`- [ ] P1 …` 步骤清单），之后每完成一步把该步改成 `- [x]` 并同步当前进度。不要追加历史，只写当前最新状态。', {
+    tool('update_work_record', '整份覆盖更新工作记录 Markdown。必须包含：任务目标、任务计划、当前进度、关键环境、已改动文件、待办、决策与风险。任务开头先写「任务计划」（`- [ ] P1 …` 步骤清单），之后每完成一步把该步改成 `- [x]` 并同步当前进度。不要追加历史，只写当前最新状态。「## 决策与风险」里每条风险写成「触发条件 → 动作 → 验收标准」，写不出验收标准的就不算记完，改写成「## 待办」里的任务。', {
       content: S('完整的新 Markdown 内容（整份替换旧文件）'),
     }, ['content']),
     tool('read_work_record', '读取当前工作记录 Markdown。', {}),
@@ -2567,11 +3185,24 @@ export function buildToolCatalog(): ToolSpec[] {
     tool('clipboard_write', '把文本写入 Windows 剪贴板。', {
       text: S('要写入的文本'),
     }, ['text']),
-    tool('launch_app', '启动程序、打开文档或 URL（Start-Process）。受设置中的“允许启动程序”开关控制。', {
+    tool('launch_app', '启动程序、打开文档或 URL（Start-Process）。受设置中的“允许启动程序”开关控制。参数 args 按单个字符串透传，不做拆分。', {
       target: S('可执行文件路径、文档路径或 URL'),
       args: S('命令行参数（可选）'),
       cwd: S('工作目录（可选）'),
     }, ['target']),
+    tool('start_program', 'Windows 专用：启动程序并返回 PID（Start-Process -PassThru）。与 launch_app 的区别：args 逐项传（含空格的自动加引号）、返回 PID 便于后续查/终止，wait=true 时等它结束并返回退出码。受“允许启动程序”开关控制。', {
+      target: S('可执行文件路径或文档路径（不接受 URL，开网址用 launch_app）'),
+      args: { type: 'array', description: '参数数组（逐项传，如 ["--port","7800"]）；也可传单个字符串', items: { type: 'string' } },
+      cwd: S('工作目录（默认工作空间）'),
+      wait: B('true 则等它结束并返回退出码（默认 false，启动后立即返回 PID）'),
+      timeout_ms: I('超时毫秒（默认：不等待时 60 秒，wait=true 时 5 分钟）'),
+    }, ['target']),
+    tool('powershell', 'Windows 专用：执行一段多行 PowerShell 脚本。脚本原样写到临时 .ps1（UTF-8 带 BOM）用 -File 执行，不需要像 exec_command 那样处理引号转义；已内置 UTF-8 输出、原生命令退出码透传，并提供 Write-Utf8File（无 BOM UTF-8 写文件）helper。受“允许执行命令”开关控制。', {
+      script: S('PowerShell 脚本正文，可多行；可用参数变量 $args'),
+      args: { type: 'array', description: '传给脚本的参数（逐项，脚本里用 $args[0] 取）；也可传单个字符串', items: { type: 'string' } },
+      cwd: S('工作目录（默认工作空间）'),
+      timeout_ms: I('超时毫秒，默认取设置里的 shell 超时'),
+    }, ['script']),
     tool('process_list', '列出进程（默认只列有主窗口的进程），可按名称或窗口标题过滤。', {
       filter: S('过滤关键字（进程名或窗口标题）'),
     }),
@@ -2586,6 +3217,17 @@ export function buildToolCatalog(): ToolSpec[] {
       path: S('需要读取的目录或文件绝对路径'),
       reason: S('为什么需要读这个路径（给用户看的一句话）'),
     }, ['path']),
+    tool('ask_user', '让用户在界面上从若干选项里点选一个（或自己填写）：问题与候选会弹到聊天输入框上方的选择面板，工具**立即返回**（不阻塞本轮），用户点选后服务端自动带着选择开启新一轮。只在确实需要用户拍板时用（方案取舍、口径不明、只有用户知道的信息）；能用默认值或常识推断出来的不要问，也不要把整段长文本当选项。调用后就结束本轮，不要重复问同一件事。', {
+      question: S('要用户回答的问题，一行说清在选什么'),
+      options: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '2~8 个候选，每项一句短标签；也可写成 {label, description} 对象补一句说明',
+      },
+      allow_multiple: { type: 'boolean', description: '是否允许多选，默认 false（单选）' },
+      allow_custom: { type: 'boolean', description: '是否允许用户自己填写其他内容，默认 true' },
+      timeout_ms: I('选项保留时长（毫秒），默认 1800000（30 分钟），有效范围 600000~86400000；过期后面板自动失效'),
+    }, ['question', 'options']),
     tool('office_doc', '办公协同：共享文档（工作空间 office/docs 下的 Markdown，可直接打开与转交）。action=list 列文档 / read 读正文 / write 新建或覆盖（可按模板生成骨架） / append 追加。覆盖已有文档必须显式 overwrite=true，原件会先留底到 office/docs/.history。', {
       action: { type: 'string', enum: ['list', 'read', 'write', 'append'], description: 'list 列文档 / read 读正文 / write 新建或覆盖 / append 追加' },
       name: S('文档名（不含扩展名），如 2026-11-21-周会纪要'),
@@ -2604,6 +3246,59 @@ export function buildToolCatalog(): ToolSpec[] {
       note: S('备注（可空）'),
     }, ['action']),
   ];
+  return applyPlatformProfile(all, platform);
+}
+
+/** 安卓专有工具：Windows 清单里应移除（在桌面上调用只会报错）。 */
+const ANDROID_ONLY_TOOLS = new Set(['ui_snapshot', 'adb_shell', 'app_list']);
+/** 仅桌面可用工具：安卓清单里应移除（安卓没有本地 OCR、剪贴板桥仅 Windows）。 */
+const WINDOWS_ONLY_TOOLS = new Set(['clipboard_read', 'clipboard_write', 'ocr', 'powershell', 'start_program']);
+
+/**
+ * 安卓上语义与桌面不同工具的「描述覆盖」：桌面是窗口/客户区/悬停/PrintWindow/OCR，
+ * 手机是整屏像素/点按(tap)/滑动(swipe)/无悬停/无本地 OCR。未列出的工具沿用原描述。
+ * Windows 上不生效（保持原描述逐字不变）。
+ */
+const ANDROID_TOOL_DESC: Record<string, string> = {
+  list_windows: '列出手上设备当前可见的界面。安卓同一时刻只有一块屏幕，故只返回一个虚拟「屏幕」条目（hwnd=screen，含屏幕像素尺寸、前台包名与是否在前台）。',
+  select_window: '选定「目标屏幕」并读取其像素尺寸（安卓只有一块屏，activate 无意义）。选好后鼠标/触摸坐标一律相对整块屏幕像素，左上角为 0,0。',
+  get_window_info: '获取当前目标屏幕的像素尺寸、前台包名与就绪状态。',
+  screenshot: '截取当前手机屏幕并作为图像返回。坐标基准是**屏幕像素**（左上 0,0），截图可能被缩放仅供观察。操作后务必截图确认结果。安卓端本工具不参与重复调用熔断，同参数连续截图不会被拦，可放心用「点一下 → 截一张」的节奏观察变化。',
+  screenshot_background: '截取当前手机屏幕（安卓无「后台渲染 / PrintWindow」概念，截到的就是此刻屏幕，不会激活或改变任何界面）。多会话并行时用它观察屏幕最省事。',
+  mouse_move: '安卓没有鼠标悬停：本工具是空操作、直接成功。要点击请直接用 mouse_click 给坐标。',
+  mouse_click: '在屏幕像素坐标 (x,y) 点一下（等价 tap）。手机没有「当前鼠标位置」，必须给 x/y。需要长按请用 long_press（hold_ms≥400 会改走长按通道，但语义不直观）。',
+  long_press: '在屏幕像素坐标 (x,y) 长按（按住不放），用于触发长按菜单 / 进入编辑态 / 长按后拖动。安卓先走无障碍的长按动作（ACTION_LONG_CLICK），命中不到可长按的控件时退回真实手势按住 duration_ms；比 mouse_click 的 hold_ms 可靠，长按一律用它。',
+  mouse_drag: '从屏幕 (x1,y1) 滑到 (x2,y2)（等价 swipe），用于滚动列表、拖动等手势。',
+  scroll: '在屏幕指定坐标处滚动（等价竖直滑动手势）。',
+  key_press: '发送系统按键：back / home / recents 等（安卓只支持有限按键，不支持桌面组合键）。',
+  key_down: '按住某个系统按键（安卓支持有限，一般直接用 key_press 点按）。',
+  key_up: '释放之前按住过的系统按键。',
+  type_text: '向当前焦点输入框输入文本。手机上的可靠打法：ui_snapshot 找输入框 → mouse_click 点它的中心聚焦 → type_text；返回值会写明实际写入通道（set-text / 全选粘贴 / 输入法提交）。**Notesnook 这类 WebView 富文本正文只认输入法通道**（无障碍直写会被吞字）：需要用户已把「ContinuousAgent 输入法」设为当前输入法（App 初始化页「输入法」一行）。写失败时按返回的提示做，不要改用 adb_shell 的 input text（它不支持中文）；写完应当回读确认。',
+  launch_app: '启动手机上的应用：target 传**包名**（如 com.streetwriters.notesnook）或**应用名称**（如 Notesnook，会模糊匹配；命中多个会返回候选让你改用包名）。手机没有可执行文件路径概念，也不能直接开网址（网页内容用 web_fetch）。启动后用 ui_snapshot 确认界面。',
+  app_list: '（Android 专属）列出手机里可启动的应用（名称 + 包名），可按关键字过滤。启动前先用它取准确包名，别猜。',
+  process_list: '列出手机正在运行的进程（PID + 进程名），可按名称过滤。手机没有「主窗口标题」，不要按标题过滤。',
+};
+
+/**
+ * 按平台裁剪工具清单并可选覆盖描述：
+ * - 安卓：移除 Windows 专有工具，套用手机语义描述；
+ * - 非安卓（Windows/Linux/macOS）：移除安卓专有工具，描述原样不动（零退化）。
+ */
+function applyPlatformProfile(tools: ToolSpec[], platform: NodeJS.Platform): ToolSpec[] {
+  const isAndroid = platform === 'android';
+  const out: ToolSpec[] = [];
+  for (const t of tools) {
+    const name = t.function.name;
+    if (isAndroid) {
+      if (WINDOWS_ONLY_TOOLS.has(name)) continue;
+      const override = ANDROID_TOOL_DESC[name];
+      out.push(override ? { type: t.type, function: { ...t.function, description: override } } : t);
+    } else {
+      if (ANDROID_ONLY_TOOLS.has(name)) continue;
+      out.push(t);
+    }
+  }
+  return out;
 }
 /** 审计卡片上展示参数用：任何序列化失败都不抛。 */
 function safeJson(value: unknown): string {

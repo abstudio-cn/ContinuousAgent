@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AndroidBridge } from './androidbridge.js';
 /** 把请求 JSON 里的非 ASCII 字符转义，避免 PowerShell 控制台编码干扰。 */
 function asciiJson(value) {
     return JSON.stringify(value).replace(/[\u0080-\uffff]/g, (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
@@ -36,9 +37,16 @@ export class NativeBridge {
     restartTimer = null;
     restartAttempts = 0;
     onChange = null;
-    supported = process.platform === 'win32';
+    /**
+     * 安卓端：能力由 App 内的 Java 侧提供（MediaProjection 截图 + 无障碍点界面），
+     * Node 通过 127.0.0.1:7801 的本地 HTTP 桥调用它。非 android 平台为 null。
+     */
+    android = process.platform === 'android' ? new AndroidBridge() : null;
+    supported = process.platform === 'win32' || process.platform === 'android';
     /** 供诊断/测试读取当前宿主进程号。 */
     get pid() {
+        if (this.android)
+            return null;
         return this.child?.pid ?? null;
     }
     /** 桥接可用性变化回调（上线/掉线/重启成功都会触发），用于推送前端横幅。 */
@@ -77,16 +85,22 @@ export class NativeBridge {
         this.restartTimer.unref?.();
     }
     get available() {
+        if (this.android)
+            return this.android.available;
         return this.supported && this.child !== null && this.ready;
     }
     get detail() {
+        if (this.android)
+            return this.android.detail;
         if (!this.supported)
-            return '原生桥接仅支持 Windows（当前 ' + process.platform + '）；键鼠、截图、OCR 不可用。';
+            return '原生桥接仅支持 Windows 与 Android（当前 ' + process.platform + '）；键鼠、截图、OCR 不可用。';
         if (this.available)
             return '原生桥接已连接（PowerShell / Win32）。';
         return this.lastError || '原生桥接未启动。';
     }
     async start() {
+        if (this.android)
+            return this.android.start();
         if (!this.supported)
             return false;
         if (this.available)
@@ -215,6 +229,14 @@ export class NativeBridge {
      * 这样任何一次工具调用都能把桥接「拉起来」，而不是永久卡在不可用状态。
      */
     async request(cmd, args = {}, timeoutMs = 30_000) {
+        if (this.android) {
+            if (!this.android.available) {
+                const ok = await this.android.start();
+                if (!ok)
+                    throw new Error(this.android.detail);
+            }
+            return (await this.android.invoke(cmd, args));
+        }
         if (this.stopping)
             throw new Error('原生桥接已关闭');
         if (!this.available) {
@@ -254,13 +276,38 @@ export class NativeBridge {
         return promise;
     }
     async listWindows() {
+        if (this.android) {
+            // 手机上只有一块屏幕，做成一个虚拟「窗口」，让上层窗口类工具照常工作
+            const st = await this.android.refreshStatus(8000);
+            const w = st && st.screenWidth > 0 ? st.screenWidth : 1080;
+            const h = st && st.screenHeight > 0 ? st.screenHeight : 2160;
+            return [{
+                    pid: st?.pid ?? 0,
+                    hwnd: 'screen',
+                    title: '手机屏幕 ' + w + 'x' + h,
+                    processName: st?.package || 'android',
+                    width: w,
+                    height: h,
+                    isForeground: true,
+                }];
+        }
         const data = await this.request('list-windows', {}, 20_000);
         return Array.isArray(data?.windows) ? data.windows : [];
     }
     async windowInfo(hwnd) {
+        if (this.android) {
+            const list = await this.listWindows();
+            const found = list.find((w) => w.hwnd === hwnd) || list[0];
+            if (!found)
+                throw new Error('手机上读不到屏幕尺寸：' + this.android.detail);
+            return found;
+        }
         return this.request('window-info', { hwnd }, 15_000);
     }
     async activate(hwnd) {
+        // 手机只有一块屏，没有「把某个窗口提到前台」这回事
+        if (this.android)
+            return true;
         const data = await this.request('activate', { hwnd }, 15_000);
         return !!data?.activated;
     }
@@ -270,6 +317,22 @@ export class NativeBridge {
      * 多会话并行时用它观察窗口，永远不会抢焦点。
      */
     async captureBackground(hwnd, maxWidth, format = 'jpeg') {
+        if (this.android) {
+            // 手机没有「后台渲染」概念：截到的就是当前屏幕，用 method 标出来免得上层误以为是 PrintWindow
+            const shot = await this.android.shot(maxWidth, format);
+            return {
+                buffer: shot.buffer,
+                width: shot.width,
+                height: shot.height,
+                clientWidth: shot.clientWidth,
+                clientHeight: shot.clientHeight,
+                method: 'mediascreen',
+                minimized: false,
+                isForeground: true,
+                occluded: false,
+                blank: false,
+            };
+        }
         const data = await this.request('capture-bg', { hwnd, maxWidth, format }, 30_000);
         try {
             const buffer = await fs.promises.readFile(data.path);
@@ -292,13 +355,32 @@ export class NativeBridge {
     }
     /** 目标窗口的前后台/最小化/遮挡状态（只读，不改任何状态）。 */
     async windowState(hwnd) {
+        if (this.android)
+            return { isForeground: true, minimized: false, visible: true, occluded: false };
         return this.request('window-state', { hwnd }, 15_000);
     }
     /** 当前前台窗口（只读）。 */
     async foreground() {
+        if (this.android) {
+            const list = await this.listWindows();
+            const found = list[0];
+            if (!found)
+                throw new Error('手机上读不到屏幕信息：' + this.android.detail);
+            return found;
+        }
         return this.request('foreground', {}, 15_000);
     }
     async capture(hwnd, maxWidth, format = 'jpeg') {
+        if (this.android) {
+            const shot = await this.android.shot(maxWidth, format);
+            return {
+                buffer: shot.buffer,
+                width: shot.width,
+                height: shot.height,
+                clientWidth: shot.clientWidth,
+                clientHeight: shot.clientHeight,
+            };
+        }
         const data = await this.request('screenshot', { hwnd, maxWidth, format }, 30_000);
         try {
             const buffer = await fs.promises.readFile(data.path);
@@ -314,7 +396,57 @@ export class NativeBridge {
             fs.promises.unlink(data.path).catch(() => undefined);
         }
     }
+    /**
+     * 安卓专属：无障碍控件树（文字 + 控件类型 + 屏幕坐标）。这是手机上「看界面」的主要手段：
+     * 比 OCR 准得多（文字与坐标是系统给的，不是识别出来的），也能直接算出点击中心点。
+     */
+    async uiSnapshot(max = 200) {
+        if (!this.android) {
+            throw new Error('ui_snapshot 只在 Android 上可用（Windows 桌面请用 screenshot / screenshot_background / ocr）。');
+        }
+        if (!this.android.available) {
+            const ok = await this.android.start();
+            if (!ok)
+                throw new Error(this.android.detail);
+        }
+        const snap = await this.android.ui(max);
+        return {
+            package: snap.package || '',
+            nodes: Array.isArray(snap.nodes) ? snap.nodes : [],
+            nodeCount: Number(snap.nodeCount) || 0,
+            truncated: !!snap.truncated,
+        };
+    }
+    /** 安卓专属：列出可启动应用（名称 + 包名）。 */
+    async listApps(q = '', max = 40) {
+        if (!this.android) {
+            throw new Error('app_list 只在 Android 上可用（Windows 桌面请用 process_list / list_windows）。');
+        }
+        if (!this.android.available) {
+            const ok = await this.android.start();
+            if (!ok)
+                throw new Error(this.android.detail);
+        }
+        return this.android.listApps(q, max);
+    }
+    /** 安卓专属：按包名启动应用（等价于点桌面图标）。 */
+    async launchApp(pkg, activity = '') {
+        if (!this.android) {
+            throw new Error('按包名启动只在 Android 上可用（Windows 桌面请传可执行文件或文档路径）。');
+        }
+        if (!this.android.available) {
+            const ok = await this.android.start();
+            if (!ok)
+                throw new Error(this.android.detail);
+        }
+        return this.android.launchApp(pkg, activity);
+    }
     async ocr(imagePath, language) {
+        if (this.android) {
+            // 安卓侧没有本地 OCR 引擎：读文字的正确途径是无障碍控件树（自带文字与坐标）
+            throw new Error('Android 上没有本地 OCR：请改用 ui_snapshot 读控件树（能直接拿到文字与坐标），'
+                + '或用 screenshot 让模型直接看画面。');
+        }
         return this.request('ocr', { path: imagePath, language }, 90_000);
     }
     async saveTemp(buffer, ext) {
@@ -328,6 +460,8 @@ export class NativeBridge {
         await fs.promises.unlink(file).catch(() => undefined);
     }
     stop() {
+        if (this.android)
+            return;
         this.stopping = true;
         this.clearRestartTimer();
         try {

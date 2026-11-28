@@ -4,7 +4,7 @@
  * 单价统一按「每百万 tokens」计（与主流厂商报价口径一致），金额 = tokens / 1e6 * 单价。
  * 三项都为 0 表示不计费，界面上不显示金额。
  */
-const MILLION = 1_000_000;
+const MILLION = 1000000;
 function num(v) {
     const n = typeof v === 'number' ? v : Number(v);
     return Number.isFinite(n) && n > 0 ? n : 0;

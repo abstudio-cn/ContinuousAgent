@@ -113,10 +113,28 @@ export interface AppSettings {
   // 外观：深色（默认）/ 白天
   theme: ThemeName;
 
+  /**
+   * 界面语言（BCP-47，如 zh-CN / en-US）。默认中文（历史行为不变）。
+   * 欢迎向导第一页选择，之后可在「设置 → 外观 → 语言」里切换；只影响界面文案，不影响发给模型的内容。
+   */
+  language: string;
+
   /** 用户昵称（初始化欢迎界面填写；每轮注入运行时上下文，让模型按这个称呼跟用户对话） */
   userName: string;
   /** 是否已完成初始化欢迎界面（false = 首次打开页面自动弹出向导） */
   onboarded: boolean;
+
+  /**
+   * WebAuthn 的 RP ID（必须是可注册域名，如 ca.example.com）。
+   * 留空 = 自动取当前访问地址的主机名；配了它可以让多个子域共用一个 rp.id，
+   * 也能在 IP 地址访问时明确告诉用户「请改用 https://<rpId>」。
+   */
+  webauthnRpId: string;
+  /**
+   * Passkey 允许的来源（每行一个 origin，如 https://ca.example.com）。
+   * 留空 = 只接受当前访问地址；配了则只接受列表内的 origin（反向代理 / 多域名共用一套凭据）。
+   */
+  webauthnOrigins: string;
 
   // 工作空间
   workspacePath: string;
@@ -132,6 +150,13 @@ export interface AppSettings {
   allowShell: boolean;
   shellTimeoutMs: number;
   allowLaunch: boolean;
+  /**
+   * 删除前需用户确认（delete_path）：默认 false（= 不勾选）。
+   * true：每次删除都先在对话中弹卡片等用户确认，没有确认通道时拒绝执行；
+   * false：不需要确认，delete_path 直接把目标移入工作空间 .trash。
+   * 安全类型选「严格」会自动勾选本项。
+   */
+  allowDelete: boolean;
   /** 允许模型申请工作空间外的可写目录（每次申请需在对话中确认，确认后本会话有效） */
   allowPathRequests: boolean;
   /** 永久放行的额外可写目录（每行一个绝对路径） */
@@ -161,6 +186,9 @@ export interface AppSettings {
   continueDelayMs: number;
   continuePrompt: string;
   maxTurns: number;
+  /** 上下文压缩触发阈值：历史消息数达到该条数后，才按 historyMaxMessages 裁剪保留 */
+  historyTriggerMessages: number;
+  /** 裁剪后保留的历史消息条数（另有首条需求 + 本次任务首轮额外保留） */
   historyMaxMessages: number;
   clickDelayMs: number;
   /** 同时运行的会话数上限（多会话并行；超限时新会话的启动请求回 409） */
@@ -286,6 +314,21 @@ export interface SessionSearchReport {
   truncated: boolean;
 }
 
+/**
+ * 选项卡片里的一项候选：
+ * - label 是显示与回传的文本（用户看到的就是它）
+ * - value 可选，给模型一个更短的代号（缺省用 label）
+ * - description 可选，按钮下方的补充说明
+ */
+export interface ChoiceOption {
+  label: string;
+  value?: string;
+  description?: string;
+}
+
+/** 选项卡片的状态：待选择 / 已选择 / 超时未选 / 已取消（运行被中断或服务重启） */
+export type ChoiceStatus = 'pending' | 'answered' | 'timeout' | 'canceled';
+
 export interface ChatItem {
   id: string;
   kind: ChatItemKind;
@@ -314,8 +357,8 @@ export interface ChatItem {
   /** 目录授权卡片：申请的可读/可写路径与理由 */
   accessPath?: string;
   accessReason?: string;
-  /** 授权类型：read=申请读取，write=申请写入，plugin=插件调用审计（旧数据缺省按 write） */
-  accessKind?: 'read' | 'write' | 'plugin';
+  /** 授权类型：read=申请读取，write=申请写入，plugin=插件调用审计，choice=让用户选一个选项（旧数据缺省按 write） */
+  accessKind?: 'read' | 'write' | 'delete' | 'plugin' | 'choice';
 
   /** 插件调用审计卡片：必须让用户看清「这个插件是来干什么的」 */
   pluginId?: string;
@@ -328,6 +371,15 @@ export interface ChatItem {
   pluginDir?: string;
   accessStatus?: 'pending' | 'granted' | 'denied';
   accessRequestId?: string;
+
+  /** 选项卡片：候选列表、是否多选、是否允许自定义输入、当前状态 */
+  choiceOptions?: ChoiceOption[];
+  choiceMultiple?: boolean;
+  choiceAllowCustom?: boolean;
+  choiceStatus?: ChoiceStatus;
+  /** 用户实际选中的选项（label 列表）；自定义输入另存 choiceCustomText */
+  choiceSelected?: string[];
+  choiceCustomText?: string;
 }
 
 export interface PluginToolInfo {

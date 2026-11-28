@@ -677,7 +677,9 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
 }
 .modal-foot { border-bottom: none; border-top: 1px solid var(--line); }
 .modal-head h2 { font-size: 16px; margin: 0; }
-.modal-head .icon-btn { margin-left: auto; }
+/* 标题栏右侧：弹性占位把「？」说明按钮与「✕」关闭按钮一起推到行尾（说明在关闭左侧） */
+.modal-head .spacer { flex: 1; }
+.modal-head .icon-btn { margin-left: 0; }
 .modal-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 190px minmax(0, 1fr); }
 .settings-nav {
   padding: 14px 10px;
@@ -708,6 +710,9 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
   border-color: var(--line);
   box-shadow: inset 2px 0 0 var(--accent);
 }
+/* 分区摘要：宽屏左导航是紧凑索引，只保留单行标题；摘要只在手机分层列表（≤640px）里出现。
+   缺这条规则时 .nav-sub 走默认 inline，会和标题挤成一行、把整列染灰（桌面端回归）。 */
+.settings-nav button .nav-sub { display: none; }
 .settings-body { overflow-y: auto; padding: 22px 26px 34px; }
 
 /* 分区标题：左侧渐变竖条 + 加粗标题，与说明文字拉开层级 */
@@ -736,6 +741,63 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
   line-height: 1.62;
   max-width: 76ch;
 }
+
+/* 本页说明的隐藏存放处：只做存储，不参与布局 */
+.help-store { display: none; }
+
+/* 标题栏「？」说明按钮：紧贴关闭按钮左侧 */
+.icon-btn.help-btn {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--muted);
+}
+.icon-btn.help-btn:hover { color: var(--text); border-color: var(--accent); }
+.icon-btn.help-btn.help-btn-empty { opacity: 0.45; }
+.icon-btn.help-btn.help-btn-empty:hover { opacity: 1; }
+
+/* 「？」弹出的说明窗口：压在设置面板之上 */
+.help-overlay { z-index: 60; }
+.help-card {
+  width: min(560px, 90vw);
+  max-height: min(72vh, 640px);
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.help-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), transparent);
+}
+.help-title { font-size: 14.5px; font-weight: 600; margin: 0; color: var(--text); letter-spacing: 0.2px; }
+.help-head .icon-btn { margin-left: auto; }
+.help-body {
+  overflow-y: auto;
+  padding: 15px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.help-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.68;
+  color: var(--muted);
+  padding-left: 11px;
+  border-left: 2px solid var(--line);
+}
+/* 字段级说明（原来内联在输入框/勾选框底下）：左边框换强调色、标签加粗，与分区级说明区分 */
+.help-note-field { border-left-color: var(--accent); }
+.help-note-label { font-weight: 600; color: var(--text); }
+.help-empty { margin: 0; font-size: 12.5px; color: var(--muted); }
 
 /* 「关于」分区：项目信息卡片 + 外链行（颜色全用变量，浅色主题无需额外覆盖） */
 .about-card {
@@ -771,14 +833,18 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-  gap: 15px 20px;
+  gap: 20px 28px;
   align-items: start;
-  padding: 16px 18px;
-  margin-top: 4px;
+  padding: 22px 24px;
+  margin-top: 8px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.015);
 }
+/* 字段区卡片（.settings-grid 自带边框/圆角/背景）与紧随其后的账户卡片之间留出空气：
+   两张卡片的 margin 都为 0，实测边框紧贴成 0px，"Passkey 允许来源"下方那段空白被挤住。
+   只命中「字段区后紧跟账户卡片」这一种结构，不影响只有字段的分区。 */
+.settings-body > .settings-grid + .account-card { margin-top: 16px; }
 .field { margin-bottom: 0; min-width: 0; }
 .field > label { display: block; font-size: 12.5px; color: #c2cbd9; margin-bottom: 7px; font-weight: 500; }
 .field .hint { font-size: 11.5px; color: var(--muted); margin-top: 6px; line-height: 1.5; }
@@ -953,6 +1019,11 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
 }
 .model-add:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); background: rgba(94, 234, 212, 0.06); }
 .model-add:disabled { opacity: 0.45; cursor: not-allowed; }
+/* 手机端「测试连接」不再占底栏，而是收进「多模型」分区（见 main.ts 的 mountTestAction）：
+   整宽一行跟在模型清单下方；桌面端按钮不在这个容器里，:empty 保证不留空行 */
+.model-actions { margin: -6px 0 14px; }
+.model-actions:empty { display: none; }
+.model-actions .btn { width: 100%; padding: 11px 14px; }
 
 /* 列表容器统一节奏（.plugin-list 原有定义见插件审计区段，不在此重复） */
 .tips-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
@@ -1018,6 +1089,111 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
   main { grid-template-columns: minmax(0, 1fr); }
   .sessions { display: none; }
   .splitter { display: none; }
+}
+
+/* 手机竖屏（<=640px）：顶栏与输入区允许换行，避免元素被压成一行后被挤成竖排文字 */
+@media (max-width: 640px) {
+  .topbar {
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 10px 12px;
+  }
+  .brand .logo { width: 32px; height: 32px; border-radius: 10px; }
+  .brand .logo img { width: 27px; height: 27px; }
+  .brand-text h1 { font-size: 14px; }
+  .brand-text .sub { display: none; }
+  .target { flex: 1 1 100%; min-width: 0; }
+  #windowSelect { min-width: 0; flex: 1 1 auto; max-width: none; }
+  .top-right { gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .status { max-width: 42vw; padding: 5px 10px; }
+  .usage {
+    max-width: 60vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #settingsBtn { padding: 7px 10px; font-size: 13px; white-space: nowrap; }
+
+  .composer { padding: 10px; }
+  .composer textarea { min-height: 54px; }
+  .composer-actions { flex-wrap: wrap; gap: 8px; }
+  .composer-actions > * { flex: 0 0 auto; }
+  .composer-actions .spacer { flex: 0 0 100%; height: 0; margin: 0; }
+  .token-meter, .ctl, .scene-mode, .attach-btn { white-space: nowrap; }
+  .ctl select { max-width: 88px; }
+  #resetBtn { margin-left: auto; }
+  #resetBtn, #stopBtn, #startBtn { padding: 8px 12px; font-size: 13px; white-space: nowrap; }
+
+  /* ---------------- 设置面板：手机改成层级列表 ----------------
+     一级 = 分区清单（每行标题 + 一句摘要 + 右侧箭头），点进去才显示该分区正文，
+     正文层顶部靠「‹」返回。宽屏仍是左导航 + 右正文的双栏，互不影响。 */
+  #settingsOverlay .modal {
+    width: 100vw;
+    height: 100vh;
+    max-width: none;
+    max-height: none;
+    border-radius: 0;
+    border: none;
+  }
+  #settingsOverlay .modal-body { grid-template-columns: minmax(0, 1fr); }
+  #settingsOverlay .modal-body[data-view="list"] .settings-body { display: none; }
+  #settingsOverlay .modal-body[data-view="detail"] .settings-nav { display: none; }
+  .settings-back { font-size: 22px; line-height: 1; padding: 0 8px; }
+  .modal-head h2 { font-size: 17px; }
+  .settings-nav {
+    border-right: none;
+    padding: 6px 0 18px;
+    gap: 0;
+    background: none;
+  }
+  .settings-nav button {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    row-gap: 2px;
+    align-items: center;
+    padding: 14px 34px 14px 16px;
+    font-size: 15px;
+    border-radius: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .settings-nav button .nav-label { grid-column: 1; grid-row: 1; color: var(--text); }
+  .settings-nav button .nav-sub {
+    display: block;
+    grid-column: 1;
+    grid-row: 2;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .settings-nav button::after {
+    content: "\203A";
+    position: absolute;
+    right: 15px;
+    top: 50%;
+    transform: translateY(-50%);
+    font-size: 20px;
+    line-height: 1;
+    color: var(--muted);
+    pointer-events: none;
+  }
+  .settings-nav button.active,
+  .settings-nav button:hover {
+    background: rgba(255, 255, 255, 0.04);
+    border-color: var(--line);
+    box-shadow: none;
+  }
+  .settings-body { padding: 14px 16px 28px; }
+  .settings-grid { grid-template-columns: minmax(0, 1fr); padding: 18px; gap: 18px; }
+  .section-note { max-width: none; }
+  .modal-foot { flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+  .modal-foot #settingsHint { flex: 1 1 100%; }
+  /* 换行后这个占位符会把按钮行往回顶，手机上直接不占位，「保存设置」才能靠右 */
+  .modal-foot .spacer { display: none; }
 }
 
 /* ---------------------------------------------------------------- 附件 / 语音 / token */
@@ -1291,6 +1467,75 @@ html[data-theme="light"] .search-hit:hover { background: rgba(226, 232, 240, 0.9
 }
 .access-reason { margin-top: 4px; font-size: 12px; color: var(--muted); }
 .access-actions { display: flex; gap: 8px; margin-top: 10px; }
+
+/* ---- 选项卡片（ask_user：让用户点选）---- */
+.choice-question { font-size: 13px; line-height: 1.55; color: var(--text); white-space: pre-wrap; }
+.choice-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.choice-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 9px 12px;
+  text-align: left;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.choice-opt:hover:not(:disabled) { border-color: var(--accent); background: rgba(94, 234, 212, 0.08); }
+.choice-opt.on { border-color: var(--accent); background: rgba(94, 234, 212, 0.16); }
+.choice-opt:disabled { cursor: default; opacity: 0.55; }
+.choice-opt.on:disabled { opacity: 0.85; }
+.choice-label { font-weight: 500; }
+.choice-desc { font-size: 12px; color: var(--muted); }
+.choice-foot { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.choice-custom {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.choice-custom:disabled { opacity: 0.55; }
+.choice-result { margin-top: 8px; font-size: 12px; color: var(--accent); }
+
+/* 选项面板：模型 ask_user 的候选显示在聊天输入框上方（不阻塞、不占聊天流） */
+.choice-tray.hidden,
+.choice-tray[hidden] { display: none; }
+.choice-tray-card {
+  border: 1px solid rgba(94, 234, 212, 0.35);
+  background: rgba(94, 234, 212, 0.07);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+.choice-tray-head { display: flex; align-items: flex-start; gap: 8px; }
+.choice-tray-icon { font-size: 14px; line-height: 1.6; color: var(--accent); }
+.choice-tray-q { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; line-height: 1.6; color: var(--text); white-space: pre-wrap; }
+.choice-tray-dismiss {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 6px;
+}
+.choice-tray-dismiss:hover { color: var(--text); background: var(--panel-2); }
+.choice-tray .choice-list { flex-direction: row; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.choice-tray .choice-opt { flex: 1 1 180px; }
+.choice-tray .choice-foot { margin-top: 10px; }
 
 .status.done { color: #052e2b; background: var(--ok); border-color: transparent; font-weight: 600; }
 
@@ -1962,6 +2207,32 @@ html[data-theme="light"] .doc.md hr {
 .login-hint { min-height: 16px; margin: 0; font-size: 12px; color: var(--danger); }
 .login-btn { width: 100%; padding: 10px 14px; }
 .login-foot { margin: 2px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--muted); }
+/* 多因子登录：方式页签 + 面板（密码 / Passkey / 安全密钥 / 动态口令） */
+.login-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 2px;
+}
+.login-tab {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+.login-tab:hover { color: var(--text); border-color: rgba(94, 234, 212, 0.35); }
+.login-tab.active {
+  color: #0b1210;
+  background: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.login-panel { display: flex; flex-direction: column; gap: 8px; }
+.login-step { margin: 2px 0 0; font-size: 12.5px; line-height: 1.6; color: var(--muted); }
 
 /* ===================== 初始化欢迎向导 ===================== */
 .onboard-overlay {
@@ -2074,6 +2345,59 @@ html[data-theme="light"] .doc.md hr {
 .onboard-check input[type="checkbox"] { margin-top: 2px; }
 .onboard-check-text { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
 .onboard-check-hint { font-size: 11.5px; color: var(--muted); }
+
+/* 向导「安全」步：当前档位的具体口径 */
+.onboard-tier-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.onboard-tier-head { font-size: 12px; font-weight: 600; color: var(--text); }
+.onboard-tier-line { font-size: 12px; line-height: 1.6; color: var(--muted); }
+
+/* 「设置 → 工具权限」顶部的安全类型快捷档 */
+.security-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+}
+.security-tier-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.security-tier-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.security-tier-cur { font-size: 11.5px; color: var(--muted); }
+.security-tier-row { display: flex; flex-wrap: wrap; gap: 10px; }
+.security-tier-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 15px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.security-tier-btn:hover { border-color: rgba(94, 234, 212, 0.42); }
+.security-tier-btn.active {
+  border-color: var(--accent);
+  background: rgba(94, 234, 212, 0.12);
+  box-shadow: 0 0 0 1px rgba(94, 234, 212, 0.22) inset;
+}
+.security-tier-btn:disabled { opacity: 0.55; cursor: default; }
+.security-tier-icon { font-size: 15px; line-height: 1; }
+.security-tier-name { font-weight: 600; }
+.security-tier .hint { margin: 0; }
 .onboard-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
 .onboard-browse {
   display: flex;
@@ -2121,13 +2445,13 @@ html[data-theme="light"] .doc.md hr {
 .account-card {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 16px 18px;
+  gap: 18px;
+  padding: 22px 24px;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: var(--panel-2);
 }
-.account-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.account-head { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
 .account-state {
   padding: 3px 9px;
   border: 1px solid var(--line);
@@ -2146,14 +2470,93 @@ html[data-theme="light"] .doc.md hr {
 .account-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px 18px;
+  gap: 18px 24px;
 }
 .account-field { display: flex; flex-direction: column; gap: 6px; }
 .account-label { font-size: 12px; color: var(--muted); }
 .account-hint { min-height: 16px; margin: 0; font-size: 12px; color: var(--muted); }
 .account-hint.err { color: var(--danger); }
 .account-hint.ok { color: var(--ok); }
-.account-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.account-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+
+/* ===================== 登录因子卡片（设置 → 账户） ===================== */
+.factors-card { gap: 16px; }
+.factors-body { display: flex; flex-direction: column; gap: 14px; }
+.factor-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.factor-chip {
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.factor-chip.on {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.1);
+  color: var(--ok);
+}
+.factor-list { display: flex; flex-direction: column; gap: 8px; }
+.factor-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr) minmax(0, auto) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.factor-kind { font-size: 11.5px; color: var(--accent); }
+.factor-label { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.factor-time { font-size: 11px; color: var(--muted); text-align: right; }
+.factor-del { padding: 3px 9px; font-size: 11.5px; }
+
+.totp-box { display: flex; flex-direction: column; gap: 8px; }
+.totp-box:empty { display: none; }
+.totp-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.totp-title { margin: 0; font-size: 12px; color: var(--muted); }
+.totp-secret code {
+  display: block;
+  padding: 8px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: ui-monospace, Consolas, "Courier New", monospace;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  word-break: break-all;
+}
+.totp-uri { margin: 0; font-size: 11px; color: var(--muted); word-break: break-all; }
+.totp-code-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.totp-code {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-family: ui-monospace, Consolas, "Courier New", monospace;
+  font-size: 12px;
+}
+.totp-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+.factor-2fa {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.factor-2fa-title { margin: 0; font-size: 12.5px; color: var(--muted); }
+.factor-2fa-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.factor-2fa-check { display: flex; align-items: center; gap: 7px; font-size: 12.5px; cursor: pointer; }
+.factor-2fa-select { max-width: 220px; }
 
 /* ===================== 浅色主题覆盖 ===================== */
 html[data-theme="light"] .login-gate {
@@ -2170,5 +2573,271 @@ html[data-theme="light"] .onboard-step { background: rgba(30, 41, 59, 0.03); }
 html[data-theme="light"] .onboard-step.active { color: #ffffff; }
 html[data-theme="light"] .onboard-choice { background: #f7f9fc; border-color: #dbe2ee; color: #1f2937; }
 html[data-theme="light"] .onboard-choice.active { background: rgba(13, 148, 136, 0.08); }
+html[data-theme="light"] .security-tier-btn { background: #ffffff; border-color: #dbe2ee; color: #1f2937; }
+html[data-theme="light"] .security-tier-btn.active { background: rgba(13, 148, 136, 0.08); border-color: #0d9488; }
 html[data-theme="light"] .onboard-dir:hover { background: rgba(13, 148, 136, 0.1); }
 html[data-theme="light"] .account-card { background: #f7f9fc; }
+html[data-theme="light"] .login-tab { background: #f7f9fc; border-color: #dbe2ee; color: #475569; }
+html[data-theme="light"] .login-tab.active { color: #ffffff; background: var(--accent); border-color: var(--accent); }
+html[data-theme="light"] .factor-row { background: #ffffff; }
+html[data-theme="light"] .totp-setup { background: #ffffff; }
+html[data-theme="light"] .totp-secret code { background: #f1f5f9; color: #1f2937; }
+html[data-theme="light"] .factor-chip.on { color: #0f766e; }
+
+/* ===================== 设置页卡片间距：窄屏（手机 WebView）=====================
+   手机内容宽仅 ~316px，加宽幅度小于桌面，避免卡片内文字被挤。
+   必须放在文件末尾：.account-card / .factors-card 的主定义在 2400+ 行，
+   同优先级下后出现的规则胜出，写在 640px 区块内会被主定义覆盖（实测死代码）。 */
+@media (max-width: 640px) {
+  .account-card { gap: 18px; padding: 20px; }
+  .account-grid { gap: 16px 16px; }
+  .factors-card { gap: 16px; }
+  /* 手机内容宽仅 ~316px，卡片之间的空隙比桌面稍窄，避免整页被拉长 */
+  .settings-body > .settings-grid + .account-card { margin-top: 14px; }
+}
+
+/* ===================== 多模型折叠行：窄屏三行信息 + 固定尺寸按钮 =====================
+   需求（手机端）：名称 / 模型名 / 思考强度 各占一行；「修改 / 删除」保持固定尺寸、文字不换行。
+   必须放在文件末尾：.model-summary-meta / .model-row-btn 的主定义在 960~1000 行，
+   同优先级下后出现的规则胜出，写进前面的 640px 区块会被主定义覆盖（实测死代码）。 */
+@media (max-width: 640px) {
+  .model-row-collapsed { align-items: flex-start; gap: 10px; padding: 11px 14px 12px; }
+  /* 信息区吃掉按钮左侧的剩余宽度：三行的按钮左边界才能上下对齐 */
+  .model-summary { flex: 1 1 auto; min-width: 0; gap: 6px; }
+  .model-summary-main { min-width: 0; }
+  .model-summary-name { max-width: none; flex: 0 1 auto; min-width: 0; }
+  .model-summary-main > .model-row-badge { flex: 0 0 auto; }
+  /* 三行：名称 → 模型名 → 思考强度 */
+  .model-summary-meta { flex-direction: column; align-items: stretch; gap: 5px; width: 100%; }
+  .model-summary-item { display: flex; width: 100%; max-width: 100%; min-width: 0; }
+  .model-summary-k { flex: 0 0 auto; }
+  .model-summary-v { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+  .model-summary-effort .model-summary-v { flex: 0 0 auto; }
+  /* 按钮：固定尺寸 + 不换行，避免被 flex 压缩后中文逐字竖排 */
+  .model-row-actions { flex: 0 0 auto; align-self: center; margin-left: 0; gap: 6px; }
+  .model-row-btn {
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 52px;
+    height: 30px;
+    padding: 0 10px;
+    white-space: nowrap;
+    word-break: keep-all;
+  }
+}
+
+/* ===================== 设置页：卡片间距统一（全分区收口）=====================
+   背景：卡片各带 margin-top（8 / 10 / 14 / 16 不一），而「字段卡片 → 账户卡片 →
+   登录因子卡片」是连续 append，两张卡片 margin 都是 0，实测边框紧贴成 0px。
+   口径：卡片之间一律 16px（窄屏 14px）；卡片内 padding ≥ 16px、gap ≥ 12px。
+   位置必须在文件末尾：卡片主定义在 800+ / 2400+ 行，同优先级下后写者胜。 */
+.settings-body > .settings-grid,
+.settings-body > .about-card,
+.settings-body > .plugin-list,
+.settings-body > .tips-list,
+.settings-body > .account-card + .account-card,
+.settings-body > .settings-grid + .account-card { margin-top: 16px; }
+.settings-body > .security-tier { margin: 0 0 16px; }
+
+/* 卡片内部：过窄的内边距 / 间隙撑到 12~18px，避免框线贴字、行与行挤在一起 */
+.about-card { gap: 12px; padding: 18px 20px; }
+.security-tier { gap: 12px; padding: 14px 16px; }
+.plugin-list { gap: 10px; }
+.plugin-row { padding: 12px 14px; }
+.plugin-row-purpose { margin-top: 8px; }
+.plugin-row-tools { margin-top: 6px; }
+.factor-list { gap: 10px; }
+.factor-row { padding: 10px 12px; }
+.tips-list { gap: 10px; }
+.field.check { padding: 12px 14px; }
+
+/* 账户分区的四个动作按钮并成一行（保存密码 / 取消密码 / 重新打开欢迎向导 / 退出登录） */
+.account-actions-main { display: flex; flex-wrap: wrap; gap: 10px; }
+.account-actions-main .btn { white-space: nowrap; flex: 0 0 auto; }
+
+@media (max-width: 640px) {
+  .settings-body > .settings-grid,
+  .settings-body > .about-card,
+  .settings-body > .plugin-list,
+  .settings-body > .tips-list,
+  .settings-body > .account-card + .account-card,
+  .settings-body > .settings-grid + .account-card { margin-top: 14px; }
+  .settings-body > .security-tier { margin: 0 0 14px; }
+  .about-card { padding: 16px; }
+  .security-tier { padding: 14px; }
+  .plugin-row { padding: 12px; }
+  .factor-row { padding: 10px; }
+  /* 手机内容宽 ~316px：四个长中文标签一行放不下 → 保持 flex 自然折成两行，
+     按钮按内容定宽且不收缩（用 grid 1fr 1fr 会被 min-content 撑出横向溢出）。
+     360 视口内容宽只有 ~294px：「保存密码 + 取消密码（改为自动登录）」原尺寸
+     86+10+198=294 正好卡边（旧 gap 12 时 296 差 2px 就折成三行，真机实测过）
+     → 左右内边距收到 12px、gap 收到 8px，留出约 10px 余量，稳定两行。 */
+  .account-actions-main { gap: 8px; }
+  .account-actions-main .btn { padding-left: 10px; padding-right: 10px; font-size: 12.5px; }
+}
+
+/* ==================================================================
+   安卓 App 主界面重排（只对手机生效）
+   main.ts 在 IS_ANDROID_UI 时给 <html> 加 .android-main，桌面 DOM/规则一行不动。
+   这里全部带 html.android-main 前缀：特异性 (0,2,1) 高于窄屏媒体查询里的单类规则，
+   不需要依赖书写顺序也能压住 @media (max-width:640px) 里的原值。
+   ================================================================== */
+
+/* 顶栏：三块各占一行、行内水平居中；行与行之间 14px。
+   ⚠ 手机 WebView 是 Chrome 77，**flex 容器的 gap 完全不生效**（实测 .topbar 行间距与
+   .brand 内 logo↔文字的间距都是 0px，而 computed rowGap 却报 10px）→ 间距一律用 margin 实现。 */
+html.android-main .topbar { flex-wrap: wrap; align-items: center; padding: 12px 14px; }
+html.android-main .topbar > .brand { flex: 1 1 100%; justify-content: flex-start; gap: 0; min-width: 0; padding-right: 0; }
+html.android-main .topbar > .target { flex: 1 1 100%; justify-content: center; gap: 0; min-width: 0; }
+html.android-main .topbar > * + * { margin-top: 14px; }
+html.android-main .topbar > .brand > * + * { margin-left: 10px; }
+html.android-main .topbar > .target > * + * { margin-left: 10px; }
+html.android-main .topbar > .top-right > * + * { margin-left: 12px; }
+html.android-main .brand .status { flex: 0 0 auto; margin-left: 10px; align-self: center; }
+html.android-main .brand-text { min-width: 0; }
+html.android-main .brand-text h1 { white-space: nowrap; }
+/* 目标窗口下拉框不再撑满整行，整组（标签+下拉+两个图标钮）才能在行内居中 */
+html.android-main .topbar > .target > #windowSelect { flex: 0 1 auto; min-width: 0; max-width: 46vw; }
+
+/* 顶部 token/价格：整行水平居中（#usage 是它第一个子项，不搬 DOM）。
+   注意 #usage 文本在手机上比视口还宽（360 视口实测 465px），
+   必须留在容器内收缩并带省略号，否则整页横向溢出；不能写 max-width:none。 */
+html.android-main .top-right { flex: 1 1 100%; flex-wrap: wrap; justify-content: center; margin-left: 0; gap: 0; min-width: 0; }
+html.android-main .top-right #usage {
+  max-width: 100%;
+  min-width: 0;
+  flex: 0 1 auto;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 输入区按钮：每行内容水平居中；行间距靠 .spacer 撑成 14px 的间隔行（gap 在 Chrome 77 无效） */
+html.android-main .composer-actions { align-items: center; justify-content: center; }
+html.android-main .composer-actions > * + * { margin-left: 8px; }
+html.android-main .composer-actions > .spacer { flex: 0 0 100%; height: 14px; margin: 0; }
+html.android-main .composer-actions > .spacer + * { margin-left: 0; }
+html.android-main #resetBtn { margin-left: 0; }
+html.android-main .composer-actions > .scene-mode { margin: 0 8px 0 0; }
+
+@media (max-width: 640px) {
+  /* 360 视口内容宽只有 ~316px：场景 + 重置/中断/开始 一行放不下，
+     gap 收到 10px、三个主按钮左右内边距收到 10px，留出余量避免折行。 */
+  html.android-main .composer-actions > #resetBtn,
+  html.android-main .composer-actions > #stopBtn,
+  html.android-main .composer-actions > #startBtn { padding-left: 10px; padding-right: 10px; }
+}
+
+/* ==================================================================
+   安卓 App：对话卡片铺满屏幕宽度
+   需求（手机端）：对话卡片放大到填充至屏幕左右边缘。
+   改前实测（PBEM00 360×748 dpr3）：main padding 左右各 18px → .chat 卡片 x=18..342（宽 324）；
+   .timeline 再带 18px 内边距 → 消息条目 x=37..313（宽 276），两侧白边合计 68px。
+   改法：main 左右内边距归 0（≤900px 是单列，.side 已隐藏，不影响文档区），
+        .chat 去掉左右边框与圆角以真正贴边；.timeline 保留 12px 内边距让文字不贴屏幕。
+   仍全部挂在 html.android-main 下，桌面规则一行不动。
+   ================================================================== */
+html.android-main main { padding-left: 0; padding-right: 0; }
+/* 对话区：铺满屏宽并隐藏边缘（去掉四边框与圆角、背景透明 → 不再是一张卡片，只剩时间线本身） */
+html.android-main .chat {
+  border-width: 0;
+  border-radius: 0;
+  background: transparent;
+}
+html.android-main .timeline { padding-left: 12px; padding-right: 12px; }
+/* 输入区：与对话区分开，单独成为一张卡片；左右各 18px + 1px 边框复现改前尺寸
+   （改前 .chat 内容宽 322、padding 14 → 输入框 294；现 360 - 18*2 = 324，减边框 2、padding 28 = 294 一致），
+   margin-bottom: 0 让卡片底边仍落在原来 composer 的位置（距屏 16px）。 */
+html.android-main .composer {
+  margin: 8px 18px 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+/* 卡片变宽后，用户气泡也跟着放宽（原来 78% 会显得两侧空得多） */
+html.android-main .item.user .bubble { max-width: 88%; }
+
+/* ==================================================================
+   安卓 App：页面背景的过渡色铺满整屏
+   需求（手机端）：背景里的过渡色要填满整个屏幕，而不是在对话区里就截断。
+   改前实测（PBEM00 360×748 dpr3，中心列每 60 设备像素采样）：
+     y=540(180 CSS) 20,24,44 → y=960(320 CSS) 14,16,25 → y≥1140(380 CSS) 恒定 11,13,18，
+     一直到屏幕底部。原因：html/body 的背景是两块**固定像素**大小的径向光斑
+     （1200×700 与 900×600，且在 60% / 55% 处就衰减为 transparent），
+     超过约 420 CSS px 之后只剩纯 --bg #0b0d12，看起来就在对话区上半段"截断"。
+   改法：安卓作用域下把背景换成贯穿整屏的线性渐变（0%→100% 百分比分段，
+        随 body 高度铺满，不依赖 100vh / dvh），原两块径向光斑降级为顶部高光叠在其上，
+        保住原来顶部偏蓝紫的调子。
+   桌面（html 上没有 android-main 类）规则一行不动。
+   ================================================================== */
+html.android-main,
+html.android-main body {
+  background:
+    radial-gradient(1200px 700px at 12% -10%, rgba(34, 50, 92, 0.62) 0%, rgba(22, 32, 58, 0) 62%),
+    radial-gradient(900px 600px at 100% 0%, rgba(46, 37, 84, 0.55) 0%, rgba(27, 22, 48, 0) 58%),
+    linear-gradient(180deg, #18233f 0%, #141c33 22%, #101725 50%, #0b0f16 78%, #07090d 100%);
+}
+/* 浅色主题同一处理：线性渐变铺满整屏，末端仍落在 --bg #f5f7fb */
+html.android-main[data-theme="light"],
+html.android-main[data-theme="light"] body {
+  background:
+    radial-gradient(1100px 640px at 8% -12%, rgba(219, 231, 251, 0.9) 0%, rgba(219, 231, 251, 0) 62%),
+    radial-gradient(900px 560px at 100% 0%, rgba(236, 230, 253, 0.85) 0%, rgba(236, 230, 253, 0) 58%),
+    linear-gradient(180deg, #d8e4fb 0%, #e1e9f8 26%, #ebf0f9 54%, #f3f6fb 80%, #f7f9fc 100%);
+}
+
+/* 顶栏原本是 rgba(13,16,23,0.75) + blur(8px)，把整屏渐变在对话区起点处压成死色
+   （真机取色：顶栏 13,16,23 恒定 vs 对话区 27,35,65），观感就成了「渐变从对话区才开始」。
+   安卓端让顶栏透明承载，渐变从屏幕最顶端连续铺到最底；文字压在 #18233f 深蓝上仍可读，
+   1px 分隔线保留（结构感），只去掉底色与模糊。桌面规则不动。 */
+html.android-main .topbar {
+  background: transparent;
+  backdrop-filter: none;
+}
+
+/* ===== 安卓设置面板「初始化」分区（原原生 InitActivity 已并入）=====
+   Chrome 77 的 flex `gap` 不生效，间距一律用 margin。 */
+html.android-main .init-card { display: flex; flex-direction: column; margin-top: 4px; }
+html.android-main .init-card > * + * { margin-top: 10px; }
+html.android-main .init-row {
+  display: flex;
+  align-items: center;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.015);
+  cursor: pointer;
+}
+html.android-main .init-row.static { cursor: default; }
+html.android-main .init-row-main { flex: 1 1 auto; min-width: 0; }
+html.android-main .init-row-label { font-size: 14px; color: var(--text); }
+html.android-main .init-row-desc { margin-top: 3px; font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+html.android-main .init-badge {
+  flex: 0 0 auto;
+  margin-left: 10px;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+html.android-main .init-badge.ok { color: var(--ok); border-color: var(--ok); }
+html.android-main .init-badge.warn { color: var(--warn); border-color: var(--warn); }
+html.android-main .init-mode-btns { display: flex; flex: 0 0 auto; }
+html.android-main .init-mode-btn {
+  font: inherit;
+  font-size: 12.5px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+}
+html.android-main .init-mode-btn + .init-mode-btn { margin-left: 8px; }
+html.android-main .init-mode-btn.on { color: var(--text); border-color: var(--ok); }
+html.android-main .init-diag { margin-top: 8px; }
+html.android-main .init-diag-line { font-size: 12px; color: var(--muted); line-height: 1.7; word-break: break-all; }

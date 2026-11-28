@@ -110,7 +110,7 @@ ContinuousAgent/
 │   │   ├── index.ts             # HTTP + SSE + REST + 静态服务
 │   │   ├── agent.ts             # 主循环 + 时间线 + 提示词装配
 │   │   ├── llm.ts               # OpenAI 兼容流式客户端
-│   │   ├── tools.ts             # 49 个工具调度 + 清单 + 沙箱/授权
+│   │   ├── tools.ts             # 51 个工具调度 + 清单 + 沙箱/授权
 │   │   ├── office.ts            # 办公协同：共享文档 + 待办看板（工作空间 office/）
 │   │   ├── record.ts            # 工作记录 / 笔记服务（按会话路径）+ 开工规划提醒
 │   │   ├── history.ts           # 历史裁剪 + 工具调用配对修复（防 HTTP 400）
@@ -137,11 +137,11 @@ ContinuousAgent/
 
 ## 工具清单
 
-共 **49 个**（`buildToolCatalog()` 可数）。旧名 `select_game_window`、`update_game_record` 等仍兼容。
+共 **51 个**（`buildToolCatalog()` 可数）。旧名 `select_game_window`、`update_game_record` 等仍兼容。
 
 | 分组 | 工具 |
 | --- | --- |
-| 窗口与视图 | `list_windows`、`select_window`、`get_window_info`、`screenshot`、`screenshot_background`、`ocr` |
+| 窗口与视图 | `list_windows`、`select_window`、`get_window_info`、`screenshot`、`screenshot_background`、`ocr`、`ui_snapshot` |
 | 键鼠 | `mouse_move`、`mouse_click`、`mouse_drag`、`scroll`、`key_press`、`key_down`、`key_up`、`type_text` |
 | 文件 | `read_file`、`list_directory`、`find_files`、`search_files`、`write_file`、`edit_file`、`apply_patch`、`delete_path`、`view_image` |
 | 命令与网络 | `exec_command`、`exec_output`、`exec_kill`、`web_fetch`、`launch_app`、`process_list`、`clipboard_read`、`clipboard_write` |
@@ -151,6 +151,7 @@ ContinuousAgent/
 
 - 坐标：目标窗口**客户区像素**，左上 (0,0)；截图只用于观察，可能等比缩放。
 - 读：本机任意路径；写/删：仅工作空间；删除进 `<工作空间>/.trash`（7 天可恢复）。
+- 手机端（Android）：截图走 MediaProjection、点击走 AccessibilityService，工具名与桌面一致（`screenshot` / `mouse_click` / `mouse_drag` / `scroll` / `key_press` / `type_text` 等），并多一个 `ui_snapshot`——它直接读系统控件树，返回每个节点的文字、类名、bounds 与可点击中心点，手机上看界面优先用它（比 OCR 和看图猜坐标都准）。两处授权（无障碍 / 屏幕读取）都只能手动开一次，详见 README「手机上跑（Android）」。
 - 截图默认转 JPEG(60) 且宽度上限 1280，只带最近 2 张图，读过即焚。`screenshot_background` 只走 `PrintWindow`：不激活窗口、不改前后台与叠放顺序，窗口被遮挡也能拿到它自己的画面；拿到的若是纯色图会明确报错并建议改用 `screenshot`。
 - `read_file` 支持分页：超窗口**不再报错**，而是截到 UTF-8 字符边界与行首，并在末尾提示「[已截断] 本次返回第 A–B 字节（文件共 S 字节），还剩 R 字节，继续读请传 offset=B」；单次上限 1 MB，`offset` 到末尾时提示「[已到末尾]」。
 - `exec_command` 支持 `background` / `wait_ms` 后台执行，配 `exec_output`（取**增量**输出）与 `exec_kill`（Windows 用 `taskkill /T /F`，POSIX 杀整个进程组）。Windows 上是 PowerShell，Linux/macOS 上是 `/bin/sh -lc`。
@@ -415,7 +416,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 - **提示词按变更频率排序**：`[静态系统提示] → [工作笔记 + 场景] → [历史] → [工作记录 + 运行上下文 + 技巧库]`。原先动态块排在历史之后，历史每轮增长会把它们一路往后推，于是永远不可能是任何一次请求的前缀。
 - **`read_file` 大文件分页**：超窗口不再报错，改为截到 UTF-8 字符边界与行首并给出 `offset` 续读指引（单次上限 1 MB）。回归 `node scripts/read-file-large-test.mjs`（60 项）。
 - **三栏宽度可拖拽**：会话列表 / 对话 / 工作记录之间两条 14px 手柄，支持拖拽、双击复位、方向键微调（16px，Shift 48px），宽度存 `localStorage`；窄屏自动隐藏右栏与右手柄，并保证对话区最小宽度。
-- **设置面板重排**：「接口与模型 + 价格统计」并入「多模型」，分区卡片化、字段多列网格、textarea 跨列；多模型行内字段直接编辑（全局字段已移除，行内留空则回落旧全局值），并设有「还没有添加模型」空态与初始化提示。
+- **设置面板重排**：「接口与模型 + 价格统计」并入「多模型」，分区卡片化、字段多列网格、textarea 跨列；多模型行内字段直接编辑（全局字段已移除，行内留空则回落旧全局值），并设有「还没有添加模型」空态与初始化提示。手机窄屏（≤640px）上面板改成**多层级列表**：一级只列分区（每行标题+摘要+右侧 `›`），点进二级才显示字段，顶部「‹ 返回」回一级；宽屏仍是左导航+右正文双栏（`main.ts` 的 `layered` 判定 + 容器 `data-view`，CSS 关在 `@media (max-width: 640px)` 内）。
 - **输入框计量精简**：下方只显示「入 N · 出 N · 金额」，命中/未命中拆分保留在顶部用量与悬浮算式里；左侧多一个场景标签（点击直达设置）。
 - **内部提醒不渲染**：「提醒模型先规划任务」「已压缩较早的对话历史」仍写入时间线，但界面不显示（数据不改，只在渲染层过滤）。
 - **工作记录侧栏增强**：会话路径、清单进度胶囊（`x/y`）、字符数胶囊与底部进度线；笔记页的进度线表示容量占用（≥0.9 变黄）。

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ContinuousAgent · 浏览器托管版</title>
+  <title data-i18n="ContinuousAgent · 浏览器托管版">ContinuousAgent · 浏览器托管版</title>
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
   <link rel="stylesheet" href="/styles.css" />
   <script>
@@ -22,27 +22,27 @@
         <span class="logo"><img src="/assets/logo.svg" alt="ContinuousAgent" /></span>
         <div class="brand-text">
           <h1>ContinuousAgent</h1>
-          <span class="sub">TypeScript · 浏览器托管版</span>
+          <span class="sub" data-i18n="TypeScript · 浏览器托管版">TypeScript · 浏览器托管版</span>
         </div>
       </div>
 
       <div class="target">
-        <span class="target-label">目标窗口</span>
-        <select id="windowSelect" title="选择要操作的目标窗口">
-          <option value="">（未选择）</option>
+        <span class="target-label" data-i18n="目标窗口">目标窗口</span>
+        <select id="windowSelect" title="选择要操作的目标窗口" data-i18n-title="选择要操作的目标窗口">
+          <option value="" data-i18n="（未选择）">（未选择）</option>
         </select>
-        <button id="refreshWindows" class="icon-btn" title="刷新窗口列表">&#8635;</button>
-        <button id="clearWindow" class="icon-btn" title="清除目标">&#10005;</button>
+        <button id="refreshWindows" class="icon-btn" title="刷新窗口列表" data-i18n-title="刷新窗口列表">&#8635;</button>
+        <button id="clearWindow" class="icon-btn" title="清除目标" data-i18n-title="清除目标">&#10005;</button>
       </div>
 
       <div class="top-right">
         <div id="statusChip" class="status idle">空闲</div>
-        <div id="usage" class="usage" title="本次会话累计 token：入（缓存命中 / 未命中）/ 出">入 0 · 出 0 tokens</div>
+        <div id="usage" class="usage" title="本次会话累计 token：入（缓存命中 / 未命中）/ 出" data-i18n-title="本次会话累计 token：入（缓存命中 / 未命中）/ 出">入 0 · 出 0 tokens</div>
         <div id="grantsChip" class="grants-chip hidden">
           <span class="grants-icon">&#128275;</span><span id="grantsCount" class="grants-count">0</span>
           <div id="grantsPop" class="grants-pop" role="tooltip"></div>
         </div>
-        <button id="settingsBtn" class="btn ghost">&#9881; 设置</button>
+        <button id="settingsBtn" class="btn ghost" data-i18n="⚙ 设置">&#9881; 设置</button>
       </div>
     </header>
 
@@ -51,19 +51,19 @@
     <main>
       <aside class="sessions">
         <div class="sessions-head">
-          <span>会话</span>
-          <button id="newSession" class="icon-btn" title="新建会话">+</button>
+          <span data-i18n="会话">会话</span>
+          <button id="newSession" class="icon-btn" title="新建会话" data-i18n-title="新建会话">+</button>
         </div>
         <div class="sessions-search">
-          <input id="sessionSearch" type="search" placeholder="搜索历史对话" autocomplete="off" spellcheck="false" />
-          <select id="searchScope" title="检索范围">
-            <option value="chat">对话</option>
-            <option value="all">全部</option>
+          <input id="sessionSearch" type="search" placeholder="搜索历史对话" data-i18n-placeholder="搜索历史对话" autocomplete="off" spellcheck="false" />
+          <select id="searchScope" title="检索范围" data-i18n-title="检索范围">
+            <option value="chat" data-i18n="对话">对话</option>
+            <option value="all" data-i18n="全部">全部</option>
           </select>
         </div>
         <div id="searchResults" class="search-results hidden"></div>
         <div id="sessionList" class="session-list"></div>
-        <div class="sessions-foot">每个会话独立保存工作记录与笔记</div>
+        <div class="sessions-foot" data-i18n="每个会话独立保存工作记录与笔记">每个会话独立保存工作记录与笔记</div>
       </aside>
 
       <div
@@ -72,24 +72,27 @@
         role="separator"
         aria-orientation="vertical"
         aria-label="拖动调整会话列表宽度，双击恢复默认"
+        data-i18n-aria="拖动调整会话列表宽度，双击恢复默认"
         tabindex="0"
         title="拖动调整会话列表宽度，双击恢复默认"
+        data-i18n-title="拖动调整会话列表宽度，双击恢复默认"
       ></div>
 
       <section class="chat">
         <div id="timeline" class="timeline"></div>
         <div class="composer">
           <div id="attachList" class="attach-list hidden"></div>
-          <textarea id="prompt" rows="3" placeholder="描述任务，例如：分析这个项目的构建脚本并修好 lint 报错。Enter 开始，Shift+Enter 换行。"></textarea>
+          <div id="choiceTray" class="choice-tray hidden" hidden></div>
+          <textarea id="prompt" rows="3" placeholder="描述任务，Enter 发送，Shift+Enter 换行" data-i18n-placeholder="描述任务，Enter 发送，Shift+Enter 换行"></textarea>
           <div class="composer-actions">
-            <button id="attachBtn" class="icon-btn attach-btn" title="添加附件（图片 / 文本，最多 8 个）">&#128206;</button>
+            <button id="attachBtn" class="icon-btn attach-btn" title="添加附件（图片 / 文本，最多 8 个）" data-i18n-title="添加附件（图片 / 文本，最多 8 个）">&#128206;</button>
             <input id="fileInput" type="file" multiple class="file-hidden" />
-            <label class="ctl hidden" id="modelCtl" title="切换模型：选中后下一轮请求就生效，不打断正在生成的这一轮">
-              <span>模型</span>
+            <label class="ctl hidden" id="modelCtl" title="切换模型：选中后下一轮请求就生效，不打断正在生成的这一轮" data-i18n-title="切换模型：选中后下一轮请求就生效，不打断正在生成的这一轮">
+              <span data-i18n="模型">模型</span>
               <select id="modelSelect"></select>
             </label>
-            <label class="ctl" title="reasoning_effort：模型思考强度">
-              <span>思考强度</span>
+            <label class="ctl" title="reasoning_effort：模型思考强度" data-i18n-title="reasoning_effort：模型思考强度">
+              <span data-i18n="思考强度">思考强度</span>
               <select id="effortSelect">
                 <option value="auto">auto</option>
                 <option value="minimal">minimal</option>
@@ -99,12 +102,12 @@
                 <option value="max">max</option>
               </select>
             </label>
-            <span id="sceneMode" class="scene-mode" title="工具场景：当前档位（点击打开设置）">场景 —</span>
-            <span id="tokenMeter" class="token-meter" title="本次会话累计 token：入 · 出 · 金额（命中/未命中明细见顶部用量）">入 0 · 出 0</span>
+            <span id="sceneMode" class="scene-mode" title="工具场景：当前档位（点击打开设置）" data-i18n-title="工具场景：当前档位（点击打开设置）">场景 —</span>
+            <span id="tokenMeter" class="token-meter" title="本次会话累计 token：入 · 出 · 金额（命中/未命中明细见顶部用量）" data-i18n-title="本次会话累计 token：入 · 出 · 金额（命中/未命中明细见顶部用量）">入 0 · 出 0</span>
             <span class="spacer"></span>
-            <button id="resetBtn" class="btn ghost">重置</button>
-            <button id="stopBtn" class="btn danger" disabled>中断运行</button>
-            <button id="startBtn" class="btn primary">开始任务</button>
+            <button id="resetBtn" class="btn ghost" data-i18n="重置">重置</button>
+            <button id="stopBtn" class="btn danger" disabled data-i18n="中断运行">中断运行</button>
+            <button id="startBtn" class="btn primary" data-i18n="开始任务">开始任务</button>
           </div>
         </div>
       </section>
@@ -115,14 +118,16 @@
         role="separator"
         aria-orientation="vertical"
         aria-label="拖动调整工作记录宽度，双击恢复默认"
+        data-i18n-aria="拖动调整工作记录宽度，双击恢复默认"
         tabindex="0"
         title="拖动调整工作记录宽度，双击恢复默认"
+        data-i18n-title="拖动调整工作记录宽度，双击恢复默认"
       ></div>
 
       <aside class="side">
         <div class="tabs">
-          <button data-tab="record" class="tab active">工作记录</button>
-          <button data-tab="notes" class="tab">工作笔记</button>
+          <button data-tab="record" class="tab active" data-i18n="工作记录">工作记录</button>
+          <button data-tab="notes" class="tab" data-i18n="工作笔记">工作笔记</button>
         </div>
         <div class="doc-meta" id="docMeta"></div>
         <div id="docView" class="doc md"></div>
@@ -132,21 +137,29 @@
     <div id="settingsOverlay" class="overlay hidden">
       <div class="modal">
         <div class="modal-head">
-          <h2>设置</h2>
-          <button id="closeSettings" class="icon-btn" title="关闭">&#10005;</button>
+          <button id="settingsBack" class="icon-btn settings-back hidden" title="返回" aria-label="返回" data-i18n-title="返回" data-i18n-aria="返回">&lsaquo;</button>
+          <h2 data-i18n="设置">设置</h2>
+          <span class="spacer"></span>
+          <button id="settingsHelp" class="icon-btn help-btn" title="本页说明" aria-label="本页说明" data-i18n-title="本页说明" data-i18n-aria="本页说明">?</button>
+          <button id="closeSettings" class="icon-btn" title="关闭" data-i18n-title="关闭">&#10005;</button>
         </div>
         <div class="modal-body">
           <nav id="settingsNav" class="settings-nav"></nav>
           <div id="settingsBody" class="settings-body"></div>
         </div>
+        <!-- 本页说明的隐藏存放处：设置正文里的 .section-note 会被搬到这里，再由「？」按钮弹窗展示 -->
+        <div id="helpStore" class="help-store" hidden></div>
         <div class="modal-foot">
           <span id="settingsHint" class="hint"></span>
           <span class="spacer"></span>
-          <button id="testConnection" class="btn ghost">测试连接</button>
-          <button id="saveSettings" class="btn primary">保存设置</button>
+          <button id="testConnection" class="btn ghost" data-i18n="测试连接">测试连接</button>
+          <button id="saveSettings" class="btn primary" data-i18n="保存设置">保存设置</button>
         </div>
       </div>
     </div>
+
+    <!-- 「？」按钮弹出的说明窗口（内容由 openHelp() 动态生成） -->
+    <div id="helpOverlay" class="overlay help-overlay hidden"></div>
 
     <div id="toast" class="toast hidden"></div>
 

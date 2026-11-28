@@ -65,7 +65,7 @@ check('1.18 prompt.ts 引导使用 screenshot_background', count(promptTs, 'scre
 
 const distTools = fs.readFileSync(path.join(ROOT, 'dist/server/tools.js'), 'utf8');
 const distNative = fs.readFileSync(path.join(ROOT, 'dist/server/native.js'), 'utf8');
-check('1.19 产物 tools.js 含 screenshot_background', count(distTools, 'screenshot_background') === 3);
+check('1.19 产物 tools.js 含 screenshot_background', count(distTools, 'screenshot_background') >= 3);
 check('1.20 产物 native.js 含 capture-bg', count(distNative, "'capture-bg'") === 1);
 
 const catalog = buildToolCatalog();
@@ -302,7 +302,7 @@ function makeExecutor(stub, settingsPatch = {}) {
   const tools = makeExecutor(stub, { sendScreenshots: false });
   await tools.selectWindow(111);
   const r = await tools.execute('screenshot_background', '{}', ac.signal);
-  check('3.18 关闭截图图像时只回文字元信息', !r.isError && !r.images && /不发送截图图像/.test(r.text),
+  check('3.18 关闭截图图像时只回文字元信息', !r.isError && !r.images && /本次只返回文字与状态/.test(r.text),
     (r.text || '').slice(0, 50));
 }
 

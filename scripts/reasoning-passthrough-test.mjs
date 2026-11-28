@@ -245,7 +245,7 @@ ok('5h streamChat 组合双判据', src.includes('shouldSendReasoningContent(set
 const dist = fs.readFileSync(path.join(PROJ, 'dist/server/llm.js'), 'utf8');
 ok('5i 产物含 reasoning_content 赋值', dist.includes('reasoning_content = prior'));
 ok('5j 产物含 shouldSendReasoningContent 定义', /function shouldSendReasoningContent/.test(dist));
-ok('5k 产物含超预算重建传参', /buildMessages\(messages, false, true, sendReasoning\)/.test(dist));
+ok('5k 产物含超预算重建传参（不带图 + 保持 reasoning 透传 + 显式关闭图片模式）', /buildMessages\(messages, false, true, sendReasoning, 0, 'payload-off'\)/.test(dist));
 ok('5l 产物含 historyHasReasoning 定义', /function historyHasReasoning/.test(dist));
 
 // ---------- 汇总 ----------

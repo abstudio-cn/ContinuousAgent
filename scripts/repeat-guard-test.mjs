@@ -36,7 +36,7 @@ function eq(actual, expected, name) {
 
 console.log('== 1) 单元：规范化 / 指纹 / 滑动窗口 ==');
 const mod = await import(pathToFileURL(path.join(ROOT, 'dist/server/repeat-guard.js')).href);
-const { RepeatGuard, REPEAT_LIMIT, REPEAT_WINDOW, normalizeToolArgs, toolCallKey } = mod;
+const { RepeatGuard, REPEAT_LIMIT, REPEAT_WINDOW, normalizeToolArgs, toolCallKey, exemptToolNames } = mod;
 
 eq(REPEAT_LIMIT, 10, '1.1 上限为 10 次');
 eq(REPEAT_WINDOW, 30, '1.2 滑动窗口为 30 次');
@@ -120,6 +120,61 @@ ok(toolCallKey('read_file', '{"a":1}') !== toolCallKey('read_file', '{"a":2}'), 
   ok(blockedA, '1.26 交替重复同一组调用也会熔断');
 }
 
+console.log('== 1b) 平台排除：安卓 screenshot 不参与熔断 ==');
+ok(typeof exemptToolNames === 'function', '1b.1 产物导出 exemptToolNames');
+eq(JSON.stringify(exemptToolNames('android')), JSON.stringify(['screenshot']), '1b.2 安卓只排除 screenshot');
+eq(exemptToolNames('win32').length, 0, '1b.3 桌面无排除项（零退化）');
+eq(exemptToolNames('linux').length, 0, '1b.4 linux 无排除项');
+eq(exemptToolNames('darwin').length, 0, '1b.5 darwin 无排除项');
+{
+  // 安卓：同参数连续 20 次截图全部放行，且一次都不进滑窗
+  const g = new RepeatGuard(REPEAT_LIMIT, REPEAT_WINDOW, exemptToolNames('android'));
+  let blocked = 0;
+  let exemptSeen = 0;
+  for (let i = 0; i < 20; i++) {
+    const r = g.observe('screenshot', '{}');
+    if (r.blocked) blocked++;
+    if (r.exempt === true) exemptSeen++;
+  }
+  eq(blocked, 0, '1b.6 安卓连续 20 次同参数截图全程不熔断');
+  eq(exemptSeen, 20, '1b.7 每次都标记为排除项');
+  eq(g.history.length, 0, '1b.8 排除项不入窗（不挤占其它工具）');
+}
+{
+  // 桌面：同样 20 次，第 11 次起熔断
+  const g = new RepeatGuard(REPEAT_LIMIT, REPEAT_WINDOW, exemptToolNames('win32'));
+  let firstBlockedAt = -1;
+  for (let i = 1; i <= 20; i++) {
+    if (g.observe('screenshot', '{}').blocked && firstBlockedAt < 0) firstBlockedAt = i;
+  }
+  eq(firstBlockedAt, REPEAT_LIMIT + 1, '1b.9 桌面截图仍在第 11 次熔断（零退化）');
+}
+{
+  // 排除项不挤占滑窗：window=3，先打 5 次截图，再打 3 次普通调用
+  const g = new RepeatGuard(2, 3, ['screenshot']);
+  for (let i = 0; i < 5; i++) g.observe('screenshot', '{}');
+  g.observe('t', '{"k":1}');
+  g.observe('t', '{"k":1}');
+  eq(g.observe('t', '{"k":1}').blocked, true, '1b.10 截图没有把普通调用的滑窗挤掉（第 3 次即熔断）');
+}
+{
+  // 混合：安卓上排除项之外的调用照样熔断
+  const g = new RepeatGuard(REPEAT_LIMIT, REPEAT_WINDOW, exemptToolNames('android'));
+  for (let i = 0; i < 20; i++) g.observe('screenshot', '{}');
+  let blockedAt = -1;
+  for (let i = 1; i <= 11; i++) {
+    if (g.observe('mouse_click', '{"x":1,"y":2}').blocked && blockedAt < 0) blockedAt = i;
+  }
+  eq(blockedAt, REPEAT_LIMIT + 1, '1b.11 安卓上非排除工具仍按阈值熔断');
+}
+{
+  // 工具名带首尾空白也认
+  const g = new RepeatGuard(REPEAT_LIMIT, REPEAT_WINDOW, exemptToolNames('android'));
+  const padded = g.observe(' screenshot ', '{}');
+  ok(!padded.blocked && padded.exempt === true, '1b.12 工具名首尾空白也识别为排除项');
+  eq(g.history.length, 0, '1b.13 带空白的排除项同样不入窗');
+}
+
 console.log('== 2) 接线：产物里确实接上了熔断 ==');
 const agentJs = fs.readFileSync(path.join(ROOT, 'dist/server/agent.js'), 'utf8');
 const promptJs = fs.readFileSync(path.join(ROOT, 'dist/shared/prompt.js'), 'utf8');
@@ -146,6 +201,12 @@ ok(agentJs.includes('repeatStop = { name: call.name, count: repeated.count };'),
 }
 ok(promptJs.includes('原地打转会被熔断'), '2.11 系统提示词已告知熔断规则');
 ok(promptJs.includes('最近 30 次调用里同一调用出现超过 10 次'), '2.12 提示词写明阈值口径');
+{
+  const flatAgent = agentJs.replace(/\s+/g, ' ');
+  ok(flatAgent.includes('new RepeatGuard(REPEAT_LIMIT, REPEAT_WINDOW, exemptToolNames())'), '2.13 主循环把平台排除集传给熔断器');
+  const toolsJs = fs.readFileSync(path.join(ROOT, 'dist/server/tools.js'), 'utf8');
+  ok(toolsJs.includes('安卓端本工具不参与重复调用熔断'), '2.14 安卓 screenshot 描述告知模型不受熔断限制');
+}
 
 console.log('== 3) 端到端：真实循环 + SSE mock 模型 ==');
 const waitPort = (port, ms = 20000) => new Promise((resolve, reject) => {

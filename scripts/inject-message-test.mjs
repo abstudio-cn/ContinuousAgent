@@ -49,7 +49,7 @@ console.log('== 1) 源码 / 产物接线 ==');
   eq(countOf(agentSrc, 'injectUserMessage('), 1, '1.1 服务端模块内 injectUserMessage 只定义一次');
   // 多会话改造后：路由层只剩 2 处调用（/api/agent/start 的同会话运行中分支 + /api/agent/message 专用路由），
   // 子会话不再走独立分支（每会话一个 runner，用同一套 start 路径）
-  eq(countOf(indexSrc, 'injectUserMessage('), 2, '1.1b 路由层调用形成 2 处（start 运行中分支 + 专用路由）');
+  eq(countOf(indexSrc, 'injectUserMessage('), 3, '1.1b 路由层调用形成 3 处（start 运行中分支 + 专用路由 + 选项作答注入）');
   ok(/injectUserMessage\(text: string, attachments: Attachment\[\] = \[\]\)/.test(agentSrc), '1.2 签名接受文本与附件');
   eq(countOf(agentSrc, 'private drainInjected(): number'), 1, '1.3 排空方法只定义一次');
   ok(countOf(agentSrc, 'this.drainInjected();') >= 2, '1.4 循环顶部与 finally 都排空',

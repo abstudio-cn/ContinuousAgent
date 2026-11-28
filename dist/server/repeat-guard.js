@@ -14,6 +14,20 @@
 export const REPEAT_WINDOW = 30;
 /** 同一调用在窗口内允许出现的最大次数；再出现一次（第 11 次）即熔断。 */
 export const REPEAT_LIMIT = 10;
+/**
+ * 按平台排除在熔断之外的工具。
+ *
+ * 安卓的 screenshot 是「看屏幕」：屏幕内容会随时间变化，同一参数（手机上通常就是 `{}`）
+ * 连续截图是「点一下 → 看一眼 → 再点」的正常打法，不是原地打转；把它计入滑窗只会
+ * 让正常操作在第 11 次被误杀。桌面上的 screenshot 不受影响（win32 没有排除项）。
+ */
+const EXEMPT_BY_PLATFORM = {
+    android: ['screenshot'],
+};
+/** 该平台下不参与重复调用熔断的工具名（桌面返回空数组，行为零变化）。 */
+export function exemptToolNames(platform = process.platform) {
+    return [...(EXEMPT_BY_PLATFORM[platform] ?? [])];
+}
 function sortValue(value) {
     if (Array.isArray(value))
         return value.map(sortValue);
@@ -51,9 +65,13 @@ export class RepeatGuard {
     limit;
     window;
     recent = [];
-    constructor(limit = REPEAT_LIMIT, window = REPEAT_WINDOW) {
+    exempt;
+    constructor(limit = REPEAT_LIMIT, window = REPEAT_WINDOW, 
+    /** 按平台排除的工具名：命中即既不计数也不入窗（不挤掉其它工具的滑窗） */
+    exempt = []) {
         this.limit = limit;
         this.window = window;
+        this.exempt = new Set(exempt);
     }
     /** 清空历史（新一轮 start() 开始时调用）。 */
     reset() {
@@ -69,13 +87,17 @@ export class RepeatGuard {
      */
     observe(name, rawArgs) {
         const key = toolCallKey(name, rawArgs);
+        if (this.exempt.has((name || '').trim())) {
+            // 排除项：完全不参与统计——不入窗，因此也不会把别的工具的调用挤出窗口
+            return { key, count: 0, blocked: false, exempt: true };
+        }
         const count = this.recent.reduce((n, item) => (item === key ? n + 1 : n), 0);
         if (count >= this.limit)
-            return { key, count, blocked: true };
+            return { key, count, blocked: true, exempt: false };
         this.recent.push(key);
         if (this.recent.length > this.window)
             this.recent.splice(0, this.recent.length - this.window);
-        return { key, count, blocked: false };
+        return { key, count, blocked: false, exempt: false };
     }
 }
 //# sourceMappingURL=repeat-guard.js.map

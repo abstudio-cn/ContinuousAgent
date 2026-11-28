@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isSceneId } from '../shared/scenes.js';
+import { normalizeLang } from '../shared/i18n.js';
 import { dataDir, defaultWorkspace, legacyDataDir, normalizePath, settingsPath } from './paths.js';
 /** 多模型数量上限（防止设置文件与下拉框被写爆）。 */
 export const MAX_MODEL_PROFILES = 12;
@@ -18,11 +19,16 @@ export function defaultSettings() {
         activeModelId: '',
         // 外观：'dark' 深色（默认）| 'light' 白天
         theme: 'dark',
+        // 界面语言（BCP-47）：默认中文，历史行为不变；不在受支持列表里的值统一回退中文
+        language: 'zh-CN',
         // 初始化向导：昵称会进每轮运行时上下文；onboarded 决定是否自动弹出向导
         userName: '',
         onboarded: false,
         // 访问密码（scrypt 哈希；空串 = 自动登录）
         passwordHash: '',
+        // WebAuthn：两项都留空 = 沿用「当前访问地址」自动推导（默认零变化）
+        webauthnRpId: '',
+        webauthnOrigins: '',
         // 价格统计：单价按「每百万 tokens」计，均为 0 表示不计费
         priceCacheHit: 0,
         priceInput: 0,
@@ -41,6 +47,8 @@ export function defaultSettings() {
         allowShell: true,
         shellTimeoutMs: 60_000,
         allowLaunch: true,
+        // 删除前需用户确认：默认不勾选（不勾选 = 直接移入 .trash 不询问）；勾选后每次删除都等用户确认
+        allowDelete: false,
         allowPathRequests: true,
         extraWritePaths: '',
         strictReadMode: false,
@@ -57,7 +65,9 @@ export function defaultSettings() {
         continueDelayMs: 1500,
         continuePrompt: '继续。先确认当前状态（读文件/看输出/必要时截图），再推进下一步，并在本轮结束时用 update_work_record 更新工作记录。',
         maxTurns: 500,
-        historyMaxMessages: 24,
+        // 上下文压缩：历史消息数达到触发阈值后才裁剪，裁剪后保留最近 historyMaxMessages 条
+        historyTriggerMessages: 45,
+        historyMaxMessages: 20,
         clickDelayMs: 60,
         maxConcurrentRuns: 3,
         sendScreenshots: true,
@@ -204,10 +214,25 @@ export function mergeSettings(base, patch) {
     // 外观：只接受 dark / light，其它值一律回退深色
     const theme = str(p.theme, s.theme, 12).toLowerCase();
     s.theme = theme === 'light' ? 'light' : 'dark';
+    // 界面语言：规范化到受支持的 id（未知语言回退中文，不报错）
+    if (typeof p.language === 'string')
+        s.language = normalizeLang(p.language);
     // 昵称：允许清空（空串 = 不称呼），只做长度与换行清洗
     if (typeof p.userName === 'string')
         s.userName = p.userName.replace(/\s+/g, ' ').trim().slice(0, 40);
     s.onboarded = bool(p.onboarded, s.onboarded);
+    // WebAuthn：rpId 只留主机名形态（去协议/端口/路径，转小写）；允许来源按行或逗号拆分、去重限量
+    if (typeof p.webauthnRpId === 'string')
+        s.webauthnRpId = p.webauthnRpId.trim().toLowerCase().slice(0, 253);
+    if (typeof p.webauthnOrigins === 'string') {
+        const seen = new Set();
+        for (const item of p.webauthnOrigins.replace(/\r\n?/g, '\n').split(/[\n,]/)) {
+            const v = item.trim().toLowerCase().replace(/\/+$/, '');
+            if (v && v.length <= 200 && seen.size < 12)
+                seen.add(v);
+        }
+        s.webauthnOrigins = Array.from(seen).join('\n');
+    }
     // 密码不走这个入口：patch 里即便带了 passwordHash 也**忽略**，
     // 只能经 setPasswordHash() / clearPasswordHash() 写入。
     // 单价允许小数（常见 0.15 / 2.5 这类报价），上限给到 10000 元/百万以防误输
@@ -232,6 +257,7 @@ export function mergeSettings(base, patch) {
     s.allowShell = bool(p.allowShell, s.allowShell);
     s.shellTimeoutMs = clampInt(p.shellTimeoutMs, s.shellTimeoutMs, 1000, 1_800_000);
     s.allowLaunch = bool(p.allowLaunch, s.allowLaunch);
+    s.allowDelete = bool(p.allowDelete, s.allowDelete);
     s.allowPathRequests = bool(p.allowPathRequests, s.allowPathRequests);
     s.extraWritePaths = str(p.extraWritePaths, s.extraWritePaths, 4000);
     s.strictReadMode = bool(p.strictReadMode, s.strictReadMode);
@@ -249,6 +275,8 @@ export function mergeSettings(base, patch) {
     if (typeof p.continuePrompt === 'string')
         s.continuePrompt = p.continuePrompt.slice(0, 2000);
     s.maxTurns = clampInt(p.maxTurns, s.maxTurns, 0, 100_000);
+    // 上下文压缩：触发阈值（达到该条数才裁剪）与保留条数（裁剪后留下的最近消息数）
+    s.historyTriggerMessages = clampInt(p.historyTriggerMessages, s.historyTriggerMessages, 10, 1000);
     s.historyMaxMessages = clampInt(p.historyMaxMessages, s.historyMaxMessages, 10, 400);
     s.clickDelayMs = clampInt(p.clickDelayMs, s.clickDelayMs, 0, 5000);
     s.maxConcurrentRuns = clampInt(p.maxConcurrentRuns, s.maxConcurrentRuns, 1, 16);

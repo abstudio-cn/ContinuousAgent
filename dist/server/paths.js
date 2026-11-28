@@ -41,37 +41,42 @@ function canonical(p) {
     }
 }
 /**
- * 目标是否位于工作空间内。除字符串前缀检查外，还解析真实路径（符号链接/联接点），
- * 防止通过链接逃逸出工作空间。
+ * 把路径归一到「真实位置」：自身存在则 realpath；不存在则向上找最近的已存在祖先做
+ * realpath，再把剩余各级拼回去。
+ * 必要性：Android 上 /data/user/0 与 /data/data 指向同一目录（符号链接），只对一侧做
+ * realpath 会让前缀比较必然失败，表现为「工作记录路径不在工作空间内」这类误判。
+ */
+function realPathish(p) {
+    const abs = path.resolve(p);
+    if (fs.existsSync(abs))
+        return canonical(abs);
+    const tail = [];
+    let probe = abs;
+    for (let i = 0; i < 64; i++) {
+        const parent = path.dirname(probe);
+        if (parent === probe)
+            break;
+        tail.unshift(path.basename(probe));
+        probe = parent;
+        if (fs.existsSync(probe))
+            return path.join(canonical(probe), ...tail);
+    }
+    return abs;
+}
+/**
+ * 目标是否位于工作空间内。判定前把两侧都归一到真实位置（符号链接/联接点同一化），
+ * 既防止通过链接逃逸出工作空间，也避免同一目录的不同写法被误判为不同。
  */
 export function isInsideWorkspace(target, workspace) {
     if (!workspace || !workspace.trim())
         return false;
     try {
-        const ws = canonical(path.resolve(workspace));
-        const full = path.resolve(target);
         const norm = (s) => process.platform === 'win32' ? s.toLowerCase() : s;
-        const fullNorm = norm(full);
-        const wsNorm = norm(ws);
+        const wsNorm = norm(realPathish(workspace));
+        const fullNorm = norm(realPathish(target));
         if (fullNorm === wsNorm)
             return true;
-        if (!fullNorm.startsWith(wsNorm.endsWith(path.sep) ? wsNorm : wsNorm + path.sep))
-            return false;
-        // 已存在路径解析真实位置；不存在时向上找最近的存在祖先
-        let probe = full;
-        for (let i = 0; i < 32 && probe; i++) {
-            if (fs.existsSync(probe)) {
-                const real = norm(canonical(probe));
-                if (real === wsNorm)
-                    return true;
-                return real.startsWith(wsNorm.endsWith(path.sep) ? wsNorm : wsNorm + path.sep);
-            }
-            const parent = path.dirname(probe);
-            if (parent === probe)
-                break;
-            probe = parent;
-        }
-        return true;
+        return fullNorm.startsWith(wsNorm.endsWith(path.sep) ? wsNorm : wsNorm + path.sep);
     }
     catch {
         return false;

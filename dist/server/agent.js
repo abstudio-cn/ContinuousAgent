@@ -3,7 +3,7 @@ import { DONE_TOKEN, STATIC_SYSTEM_PROMPT } from '../shared/prompt.js';
 import { streamChat } from './llm.js';
 import { putImage } from './imagestore.js';
 import { trimHistoryMessages } from './history.js';
-import { RepeatGuard, REPEAT_LIMIT, REPEAT_WINDOW } from './repeat-guard.js';
+import { RepeatGuard, REPEAT_LIMIT, REPEAT_WINDOW, exemptToolNames } from './repeat-guard.js';
 import { planNudge } from './record.js';
 import { splitInputTokens } from '../shared/pricing.js';
 import { timeLabel } from './paths.js';
@@ -13,6 +13,8 @@ function nextId() {
 }
 /** 流式增量事件的合并窗口（毫秒）：窗口内的多个 token 合并成一次 item_update。 */
 const STREAM_PATCH_INTERVAL_MS = 60;
+/** 上下文压缩触发阈值默认值（历史消息数达到该条数才裁剪），与 settings.ts 的默认值保持一致。 */
+const DEFAULT_HISTORY_TRIGGER = 45;
 /** 服务端时间线：浏览器刷新/重连后可完整重放。 */
 export class Timeline {
     items = [];
@@ -322,8 +324,9 @@ export class AgentRunner {
         let nudges = 0;
         let consecutiveErrors = 0;
         this.recordUpdatedInCycle = false;
-        // 重复工具调用熔断：同一调用在最近 REPEAT_WINDOW 次里出现 REPEAT_LIMIT 次后，再一次就中断本轮
-        const repeatGuard = new RepeatGuard();
+        // 重复工具调用熔断：同一调用在最近 REPEAT_WINDOW 次里出现 REPEAT_LIMIT 次后，再一次就中断本轮。
+        // 按平台排除的工具（安卓 screenshot：同参数连续截图是正常打法）不参与统计。
+        const repeatGuard = new RepeatGuard(REPEAT_LIMIT, REPEAT_WINDOW, exemptToolNames());
         // 首次规划守卫：工作记录里还没有可用的「## 任务计划」（或计划已全部勾选）时，
         // 主动提醒模型先把计划写进工作记录再动手——提示词是软约束，这里是最低限度的硬提醒。
         const planHint = planNudge(this.deps.tools.record.read());
@@ -686,19 +689,24 @@ export class AgentRunner {
         return list;
     }
     /**
-     * 历史裁剪：保留首条用户需求 + 最近 N 条消息。裁剪点优先落在 user 边界，
-     * 其次落在完整工具组的起点，绝不把 assistant.tool_calls 与对应 tool 结果拆散；
-     * 具体规则与兜底修复见 history.ts（trimHistoryMessages / sanitizeHistory）。
+     * 历史裁剪：两个独立参数——「触发阈值」与「保留条数」。
+     * 只有历史消息数达到触发阈值时才裁剪，裁剪后保留首条用户需求 + 最近 keep 条消息。
+     * 裁剪点优先落在 user 边界，其次落在完整工具组的起点，绝不把
+     * assistant.tool_calls 与对应 tool 结果拆散；具体规则与兜底修复见 history.ts。
      */
     trimHistory(settings) {
-        const max = Math.min(400, Math.max(10, settings.historyMaxMessages));
-        if (this.history.length <= max)
+        const keep = Math.min(400, Math.max(10, settings.historyMaxMessages));
+        const rawTrigger = Number(settings.historyTriggerMessages);
+        const trigger = Math.min(1000, Math.max(10, Number.isFinite(rawTrigger) ? rawTrigger : DEFAULT_HISTORY_TRIGGER));
+        // 阈值必须大于保留条数，否则裁剪后仍会超过阈值，导致每轮都重复裁剪
+        const gate = Math.max(trigger, keep + 1);
+        if (this.history.length < gate)
             return;
-        const { messages, removed } = trimHistoryMessages(this.history, max);
+        const { messages, removed } = trimHistoryMessages(this.history, keep);
         if (removed <= 0)
             return;
         this.history = messages;
-        this.pushItem('system', '已压缩较早的对话历史（移除 ' + removed + ' 条，保留最近 ' + max + ' 条；工作记录完整）');
+        this.pushItem('system', '已压缩较早的对话历史（移除 ' + removed + ' 条，保留最近 ' + keep + ' 条；工作记录完整）');
     }
 }
 /**

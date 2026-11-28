@@ -17,6 +17,22 @@ export const REPEAT_WINDOW = 30;
 /** 同一调用在窗口内允许出现的最大次数；再出现一次（第 11 次）即熔断。 */
 export const REPEAT_LIMIT = 10;
 
+/**
+ * 按平台排除在熔断之外的工具。
+ *
+ * 安卓的 screenshot 是「看屏幕」：屏幕内容会随时间变化，同一参数（手机上通常就是 `{}`）
+ * 连续截图是「点一下 → 看一眼 → 再点」的正常打法，不是原地打转；把它计入滑窗只会
+ * 让正常操作在第 11 次被误杀。桌面上的 screenshot 不受影响（win32 没有排除项）。
+ */
+const EXEMPT_BY_PLATFORM: Readonly<Record<string, readonly string[]>> = {
+  android: ['screenshot'],
+};
+
+/** 该平台下不参与重复调用熔断的工具名（桌面返回空数组，行为零变化）。 */
+export function exemptToolNames(platform: NodeJS.Platform = process.platform): string[] {
+  return [...(EXEMPT_BY_PLATFORM[platform] ?? [])];
+}
+
 function sortValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortValue);
   if (value && typeof value === 'object') {
@@ -56,16 +72,23 @@ export interface RepeatCheck {
   count: number;
   /** 是否超限：true 表示这次调用不应执行，应直接熔断 */
   blocked: boolean;
+  /** 是否属于按平台排除的工具：true 表示本次未参与统计（永远不熔断） */
+  exempt: boolean;
 }
 
 /** 滑动窗口计数器：每次执行工具前调一次 observe()。 */
 export class RepeatGuard {
   private recent: string[] = [];
+  private readonly exempt: Set<string>;
 
   constructor(
     private readonly limit: number = REPEAT_LIMIT,
     private readonly window: number = REPEAT_WINDOW,
-  ) {}
+    /** 按平台排除的工具名：命中即既不计数也不入窗（不挤掉其它工具的滑窗） */
+    exempt: Iterable<string> = [],
+  ) {
+    this.exempt = new Set(exempt);
+  }
 
   /** 清空历史（新一轮 start() 开始时调用）。 */
   reset(): void {
@@ -83,10 +106,14 @@ export class RepeatGuard {
    */
   observe(name: string, rawArgs: string | null | undefined): RepeatCheck {
     const key = toolCallKey(name, rawArgs);
+    if (this.exempt.has((name || '').trim())) {
+      // 排除项：完全不参与统计——不入窗，因此也不会把别的工具的调用挤出窗口
+      return { key, count: 0, blocked: false, exempt: true };
+    }
     const count = this.recent.reduce((n, item) => (item === key ? n + 1 : n), 0);
-    if (count >= this.limit) return { key, count, blocked: true };
+    if (count >= this.limit) return { key, count, blocked: true, exempt: false };
     this.recent.push(key);
     if (this.recent.length > this.window) this.recent.splice(0, this.recent.length - this.window);
-    return { key, count, blocked: false };
+    return { key, count, blocked: false, exempt: false };
   }
 }

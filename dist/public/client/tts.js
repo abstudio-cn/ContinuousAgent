@@ -3,19 +3,19 @@
  * 队列策略：off=不读 / latest=只读最新（忙时丢弃） / limit=最多排队 N 条。
  */
 export class TtsPlayer {
-    getSettings;
-    queue = [];
-    speaking = false;
-    audio = null;
-    canceled = false;
     constructor(getSettings) {
         this.getSettings = getSettings;
+        this.queue = [];
+        this.speaking = false;
+        this.audio = null;
+        this.canceled = false;
     }
     stop() {
+        var _a;
         this.canceled = true;
         this.queue = [];
         try {
-            window.speechSynthesis?.cancel();
+            (_a = window.speechSynthesis) === null || _a === void 0 ? void 0 : _a.cancel();
         }
         catch {
             /* ignore */

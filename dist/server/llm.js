@@ -2,16 +2,36 @@ import { resolveModelSettings } from './settings.js';
 import { sanitizeHistory } from './history.js';
 export class LlmError extends Error {
 }
-/** 单次请求最多携带多少条消息的截图。默认值；实际由设置 imageKeepLast 覆盖。 */
+/** 单次请求最多携带多少条**历史**消息的截图。默认值；实际由设置 imageKeepLast 覆盖。 */
 const MAX_IMAGE_MESSAGES = 2;
-/** 单张图片原始字节上限（base64 后约 1.33 倍）。 */
-const MAX_IMAGE_BYTES = 250_000;
+/**
+ * 历史截图总字节上限（按解码后的图片字节算，base64 在 JSON 里约 1.33 倍）。
+ *
+ * 旧值 250KB 是「一条消息总量」时代的遗产：真实截图（1600 宽 PNG）常常 300KB~2MB，
+ * 于是历史图**一张都带不了**，请求里只剩一句省略注记——模型面对的是空白。
+ * 现在给到 3MB：keepLast 默认 2 张时，普通截图能实打实带满。
+ */
+const MAX_IMAGE_BYTES = 3_000_000;
+/**
+ * 本轮（最后一条 user 消息之后）截图总字节预算。
+ *
+ * 单轮内连拍多张是常态（操作前一张、操作后一张、验证一张），旧值 250KB 连 2 张都装不下，
+ * 第 3 张就被省略注记顶掉——而它往往正是最新的观察依据。
+ * 实测 1600 宽 JPEG 约 115KB/张、PNG 200KB~2MB/张，这里给到 8MB：3~4 张真实截图全带得起。
+ * 必须与 MAX_PAYLOAD_BYTES 保持层级（本轮图预算 < 请求体上限），否则「带了图但发不出去」。
+ */
+const MAX_TURN_IMAGE_BYTES = 8_000_000;
+/** 单张图片按视觉 token 估算：base64 不能当文本算，否则大图会被 token 预算误杀。 */
+const IMAGE_TOKEN_ESTIMATE = 1_200;
 /** 单条工具/普通消息文本上限。 */
 const MAX_TEXT_CHARS = 20_000;
 /** system 消息单独的宽上限（记录 + 笔记 + 运行上下文）。 */
 const MAX_SYSTEM_CHARS = 120_000;
-/** 请求体硬上限。 */
-const MAX_PAYLOAD_BYTES = 4_000_000;
+/**
+ * 请求体硬上限：本轮图预算 8MB（解码后）在 JSON 里约 10.7MB base64，再加文本余量。
+ * 超出时按「先省历史图、再省本轮图」两级降级，绝不让请求发不出去。
+ */
+const MAX_PAYLOAD_BYTES = 16_000_000;
 /** 输入 token 预算。 */
 const MAX_INPUT_TOKENS = 600_000;
 export function normalizeBase(baseUrl) {
@@ -60,25 +80,133 @@ function imageBytes(images) {
     // base64 字符数 ≈ bytes * 4/3
     return images.reduce((sum, b64) => sum + Math.floor((b64.length * 3) / 4), 0);
 }
+/** 统计 payload 里的 data URL 图片张数与字符数（把 base64 从文本 token 估算里剔除）。 */
+function imageStats(messages) {
+    let count = 0;
+    let chars = 0;
+    for (const m of messages) {
+        const content = m?.content;
+        if (!Array.isArray(content))
+            continue;
+        for (const part of content) {
+            const url = part?.image_url?.url;
+            if (typeof url === 'string' && url.startsWith('data:')) {
+                count++;
+                chars += url.length;
+            }
+        }
+    }
+    return { count, chars };
+}
+/**
+ * 决定这次请求携带哪些图片。
+ *
+ * 旧实现是「条数 + 250KB 总量」一刀切、从后往前挑，对本轮同样生效：同一轮连拍 3 张就会
+ * 把最旧那张换成一条省略注记，而它偏偏可能是最新一次观察。现在的口径：
+ * - 本轮（最后一条 user 消息起）的图**全部携带**，只受 MAX_TURN_IMAGE_BYTES 限制，
+ *   且最新一张必带（哪怕单张就超预算：宁可超出，也不能让模型对着空白猜测）；
+ * - 历史轮的图仍受 keepLast 条数 + MAX_IMAGE_BYTES 字节双限（这是省 token 的关键）。
+ */
 function selectImagesToKeep(messages, burnAfterRead, keepLast = MAX_IMAGE_MESSAGES) {
     const keep = new Array(messages.length).fill(false);
-    // keepLast <= 0 表示"不携带任何历史截图"：只发本轮新图（循环条件天然不成立）
-    let total = 0;
+    const dropped = new Map();
+    // 每条消息「真正可发送」的图片：先按魔数滤掉服务商不支持的格式（WebP/GIF/BMP/HEIC…）
+    // 与损坏的 base64。预算只统计能发出去的字节，避免一张发不出的图把预算占满。
+    const sendable = messages.map(() => []);
+    let turnStart = 0;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].role === 'user') {
+            turnStart = i;
+            break;
+        }
+    }
+    // 1) 本轮：从新到旧全带，最新一张无条件带上
+    let turnTotal = 0;
+    for (let i = messages.length - 1; i >= turnStart; i--) {
+        const m = messages[i];
+        if (!m.images || m.images.length === 0)
+            continue;
+        if (burnAfterRead && m.imageConsumed) {
+            dropped.set(i, 'consumed');
+            continue;
+        }
+        const usable = m.images.filter(isDeliverableImage);
+        sendable[i] = usable;
+        if (usable.length === 0) {
+            dropped.set(i, 'format');
+            continue;
+        }
+        const size = imageBytes(usable);
+        if (turnTotal === 0 || turnTotal + size <= MAX_TURN_IMAGE_BYTES) {
+            keep[i] = true;
+            turnTotal += size;
+        }
+        else {
+            dropped.set(i, 'turn-budget');
+        }
+    }
+    // 2) 历史：条数 + 字节双限（keepLast <= 0 表示不携带任何历史截图）
+    let histTotal = 0;
     let kept = 0;
-    for (let i = messages.length - 1; i >= 0 && kept < keepLast; i--) {
+    for (let i = turnStart - 1; i >= 0; i--) {
         const m = messages[i];
         if (!m.images || m.images.length === 0)
             continue;
         if (burnAfterRead && m.imageConsumed)
             continue;
-        const size = imageBytes(m.images);
-        if (total + size > MAX_IMAGE_BYTES)
+        const usable = m.images.filter(isDeliverableImage);
+        sendable[i] = usable;
+        if (usable.length === 0) {
+            dropped.set(i, 'format');
             continue;
+        }
+        if (kept >= keepLast) {
+            dropped.set(i, 'keep-limit');
+            continue;
+        }
+        const size = imageBytes(usable);
+        if (histTotal + size > MAX_IMAGE_BYTES) {
+            dropped.set(i, 'image-budget');
+            continue;
+        }
         keep[i] = true;
-        total += size;
+        histTotal += size;
         kept++;
     }
-    return keep;
+    return { keep, dropped, sendable };
+}
+/**
+ * 图片没被携带时给模型的说明。
+ *
+ * 必须同时说清「这次没发」和「怎么才能看到」：含糊的「已省略」会让模型以为图还在，
+ * 反复在正文里解释「已载入但看不到」，用户看到的就是那句让人困惑的提示。
+ */
+function imageSkipNote(reason, keepLast, mode, includeImages) {
+    if (!includeImages || mode === 'payload-off') {
+        return '[本次请求体超出上限，全部截图未随请求发送；需要画面时请用更小的 max_width 重新截图]';
+    }
+    if (reason === 'consumed') {
+        return '[本条截图已随上一轮请求发送过（读后不再重复携带）；如需再看请重新截图]';
+    }
+    if (reason === 'format') {
+        return '[本条图片未随请求发送：图片格式不被服务商支持（只接受 PNG/JPEG），' +
+            '已不随请求发送；请先用工具把它转成 PNG 或 JPEG 再传入]';
+    }
+    if (reason === 'turn-budget') {
+        return '[本条图片未随请求发送：本轮图片总量超出 ' + Math.round(MAX_TURN_IMAGE_BYTES / 1000) +
+            'KB 预算（已优先发送最新的几张）；需要时请用更小的 max_width 重新截图]';
+    }
+    if (reason === 'image-budget') {
+        return '[历史截图未随本次请求发送：历史截图总量超出 ' + Math.round(MAX_IMAGE_BYTES / 1000) +
+            'KB 上限（本轮新截图优先）；需要时请重新截图或 view_image]';
+    }
+    if (mode === 'payload-trim') {
+        return '[历史截图未随本次请求发送：请求体接近上限，已优先保证本轮新截图]';
+    }
+    return keepLast > 0
+        ? '[历史截图未随本次请求发送：历史只保留最近 ' + keepLast +
+            ' 张（可在设置「历史截图保留张数」调大）；需要时请重新截图或 view_image]'
+        : '[历史截图未随本次请求发送：已设为不携带历史截图；需要时请重新截图或 view_image]';
 }
 export function markImagesConsumed(messages) {
     for (const m of messages) {
@@ -86,9 +214,73 @@ export function markImagesConsumed(messages) {
             m.imageConsumed = true;
     }
 }
+/**
+ * 去掉 data URL 前缀与所有非法字符（空白/换行也在内）。
+ *
+ * 部分网关会把 base64 里的换行当成非法字符而回 400，所以进请求体前先清洗。
+ */
+export function cleanBase64(raw) {
+    let s = String(raw || '').trim();
+    const m = /^data:[^;,]*;base64,/i.exec(s);
+    if (m)
+        s = s.slice(m[0].length);
+    return s.replace(/[^A-Za-z0-9+/=]/g, '');
+}
+/**
+ * 按 base64 解码后的首字节魔数识别图片真实格式（不看扩展名、不信客户端声明的 MIME）。
+ *
+ * 旧实现只判「是不是 JPEG」，其余一律贴 `data:image/png` 标签，于是 WebP/GIF/BMP/HEIC
+ * 被谎报成 PNG，服务商按 PNG 解码必然失败，整轮请求被 HTTP 400 顶掉：
+ * `You have uploaded an unsupported image. Please make sure your image is valid and in a
+ * supported image format.`
+ */
+export function sniffImageMime(b64) {
+    const clean = cleanBase64(b64);
+    if (clean.length < 16)
+        return null;
+    const head = Buffer.from(clean.slice(0, 32), 'base64');
+    if (head.length < 8)
+        return null;
+    if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47 &&
+        head[4] === 0x0d && head[5] === 0x0a && head[6] === 0x1a && head[7] === 0x0a)
+        return 'image/png';
+    if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff)
+        return 'image/jpeg';
+    if (head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x38)
+        return 'image/gif';
+    if (head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46 &&
+        head.length >= 12 && head[8] === 0x57 && head[9] === 0x45 && head[10] === 0x42 && head[11] === 0x50)
+        return 'image/webp';
+    if (head[0] === 0x42 && head[1] === 0x4d)
+        return 'image/bmp';
+    return null;
+}
+/**
+ * 服务商能接受的图片格式白名单：只发 PNG / JPEG。
+ *
+ * OpenAI 还收 WebP/GIF，但 DeepSeek 等只认 PNG/JPEG（用户实测的 400 就是这么来的）。
+ * 按最保守的公共交集定白名单，任何端点上都不会因为格式被拒；其它格式改为
+ * 「不发 + 明说怎么转」，而不是发一张标签错误的图把整轮请求废掉。
+ */
+const DELIVERABLE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg']);
+/** 这张图能不能随请求发出去：魔数在白名单内且清洗后的 base64 足够长。 */
+export function isDeliverableImage(b64) {
+    const clean = cleanBase64(b64);
+    if (clean.length < 32)
+        return false;
+    const mime = sniffImageMime(clean);
+    return mime !== null && DELIVERABLE_IMAGE_MIMES.has(mime);
+}
+/**
+ * 生成 data URL：**MIME 必须取自魔数**，贴错标签就会让服务商解码失败并回 400。
+ * 不在白名单内的格式返回 null（调用方已在选择阶段用 isDeliverableImage 过滤）。
+ */
 function dataUrl(b64) {
-    const isJpeg = b64.startsWith('/9j/');
-    return (isJpeg ? 'data:image/jpeg;base64,' : 'data:image/png;base64,') + b64;
+    const clean = cleanBase64(b64);
+    const mime = sniffImageMime(clean);
+    if (!mime || !DELIVERABLE_IMAGE_MIMES.has(mime))
+        return null;
+    return 'data:' + mime + ';base64,' + clean;
 }
 /**
  * 是否需要把历史 assistant 的 reasoning_content 回传给服务端。
@@ -152,7 +344,10 @@ function buildContent(text, images) {
     if (text.trim())
         parts.push({ type: 'text', text });
     for (const img of images) {
-        parts.push({ type: 'image_url', image_url: { url: dataUrl(img) } });
+        const url = dataUrl(img);
+        // null = 格式不在白名单/数据损坏：宁可不发，也不发一张标签错误的图（会被服务商 400 掉整轮）
+        if (url)
+            parts.push({ type: 'image_url', image_url: { url } });
     }
     return parts;
 }
@@ -165,32 +360,39 @@ function buildContent(text, images) {
  * - assistant 的 tool_calls 必须无条件带上：图片分支不能把它吃掉，
  *   否则它后面的 tool 结果就成了孤儿（HTTP 400 的另一条来源）。
  */
-export function buildMessages(messages, includeImages = true, burnAfterRead = true, sendReasoning = false, keepLast = MAX_IMAGE_MESSAGES) {
+export function buildMessages(messages, includeImages = true, burnAfterRead = true, sendReasoning = false, keepLast = MAX_IMAGE_MESSAGES, imageMode = 'normal') {
     const safe = sanitizeHistory(messages).messages;
-    const keep = includeImages
+    const plan = includeImages
         ? selectImagesToKeep(safe, burnAfterRead, keepLast)
-        : new Array(safe.length).fill(false);
+        : {
+            keep: new Array(safe.length).fill(false),
+            dropped: new Map(),
+            sendable: safe.map(() => []),
+        };
+    const keep = plan.keep;
     const out = [];
     for (let i = 0; i < safe.length; i++) {
         const m = safe[i];
         const hasImages = !!m.images && m.images.length > 0;
-        const keepImages = hasImages && keep[i];
+        const keptImages = plan.sendable[i] ?? [];
+        const keepImages = hasImages && keep[i] && keptImages.length > 0;
         let text = m.role === 'system' ? truncateSystemText(m.content) : truncateText(m.content);
-        if (hasImages && !keepImages) {
-            const note = keepLast > 0
-                ? '[旧截图已省略：仅保留最近 ' + keepLast + ' 张以控制请求体]'
-                : '[旧截图已省略：已设为不携带历史截图以控制请求体]';
+        if (hasImages) {
+            // 正向也要说清：模型能看到图时明确告诉它，避免它再猜「是否已附带」
+            const note = keepImages
+                ? '[图片已随本条消息发送：' + keptImages.length + ' 张]'
+                : imageSkipNote(plan.dropped.get(i), keepLast, imageMode, includeImages);
             text = (text.trim() ? text + '\n' : '') + note;
         }
         const o = { role: m.role };
         if (m.role === 'tool') {
             o.tool_call_id = m.toolCallId ?? '';
             // 空 content 在部分网关（含 DeepSeek 兼容层）也会被判为非法消息，补一个占位
-            o.content = keepImages ? buildContent(text, m.images) : (text || '(工具无输出)');
+            o.content = keepImages ? buildContent(text, keptImages) : (text || '(工具无输出)');
         }
         else if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
             // tool_calls 与图片互不排斥：先处理 tool_calls，再决定 content 形态
-            o.content = keepImages ? buildContent(text, m.images) : (text ? text : null);
+            o.content = keepImages ? buildContent(text, keptImages) : (text ? text : null);
             o.tool_calls = m.toolCalls.map((tc) => ({
                 id: tc.id,
                 type: 'function',
@@ -198,7 +400,7 @@ export function buildMessages(messages, includeImages = true, burnAfterRead = tr
             }));
         }
         else if (keepImages) {
-            o.content = buildContent(text, m.images);
+            o.content = buildContent(text, keptImages);
         }
         else {
             o.content = text;
@@ -301,19 +503,38 @@ export async function* streamChat(settings, messages, tools, signal) {
     // 字段走 llama.cpp 的 chat_template_kwargs，云端服务商不认时下面会自动回退。
     if (settings.disableThinking)
         body.chat_template_kwargs = { enable_thinking: false };
-    const send = async (payload) => {
+    // base64 不是文本：把图片字符从文本 token 里剔除，再按每张 IMAGE_TOKEN_ESTIMATE 计入。
+    // 否则 1MB 截图会被当成 250k tokens，直接撞输入预算、触发「丢掉全部截图」。
+    const measure = (payload) => {
         const json = JSON.stringify(payload);
-        const bytes = Buffer.byteLength(json, 'utf8');
-        const tokens = estimateTokens(json);
-        if (tokens > MAX_INPUT_TOKENS || bytes > MAX_PAYLOAD_BYTES) {
-            // 超预算：丢弃全部截图重建，保证不撞上下文/请求体上限
-            payload.messages = buildMessages(messages, false, true, sendReasoning);
-            const retry = JSON.stringify(payload);
-            console.warn('[llm] 超出预算，已丢弃全部截图 bytes=' + Buffer.byteLength(retry, 'utf8') +
-                ' estTokens≈' + estimateTokens(retry));
-            return retry;
+        const stats = imageStats(payload.messages);
+        const textTokens = Math.max(0, estimateTokens(json) - Math.floor(stats.chars / 4));
+        return {
+            json,
+            bytes: Buffer.byteLength(json, 'utf8'),
+            tokens: textTokens + stats.count * IMAGE_TOKEN_ESTIMATE,
+            images: stats.count,
+        };
+    };
+    const withinBudget = (m) => m.tokens <= MAX_INPUT_TOKENS && m.bytes <= MAX_PAYLOAD_BYTES;
+    const send = async (payload) => {
+        const first = measure(payload);
+        if (withinBudget(first))
+            return first.json;
+        // 一级降级：只省历史截图，保住本轮新截图（旧实现一超限就把本轮图也扔掉，
+        // 于是「工具说已截图」与「请求里没图」直接矛盾）
+        payload.messages = buildMessages(messages, true, settings.screenshotBurnAfterRead, sendReasoning, 0, 'payload-trim');
+        const second = measure(payload);
+        if (withinBudget(second)) {
+            console.warn('[llm] 超出预算，已省去历史截图（保留本轮 ' + second.images + ' 张）bytes=' +
+                second.bytes + ' estTokens≈' + second.tokens);
+            return second.json;
         }
-        return json;
+        // 二级降级：全部不带图，至少让请求发得出去（正文里会说明原因）
+        payload.messages = buildMessages(messages, false, true, sendReasoning, 0, 'payload-off');
+        const third = measure(payload);
+        console.warn('[llm] 超出预算，已丢弃全部截图 bytes=' + third.bytes + ' estTokens≈' + third.tokens);
+        return third.json;
     };
     const headers = {
         'Content-Type': 'application/json',

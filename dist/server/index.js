@@ -1,4 +1,5 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,8 @@ import { GlobalTipsStore } from './tips.js';
 import { getImage } from './imagestore.js';
 import { testConnections } from './llm.js';
 import { splitInputTokens } from '../shared/pricing.js';
+import { ChallengeStore, normalizeOrigin, sameOrigin, verifyAssertion, verifyRegistration } from './webauthn.js';
+import { AuthFactorsStore, TOTP_DIGITS, generateRecoveryCodes, generateTotpSecret, totpUri, verifyTotp, } from './authext.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(here, '..', '..'); // dist/server -> 项目根
 const publicDir = path.join(webRoot, 'public');
@@ -308,16 +311,44 @@ function refreshGrants(sessionId) {
             applyGrantsToExecutor(id, ex);
     }
 }
+/** 授权类别的文案：卡片标题、按钮与结果文案共用同一份口径 */
+function accessVerb(kind) {
+    return kind === 'read' ? '读取' : kind === 'write' ? '写入' : '删除';
+}
 /**
- * 模型申请工作空间外目录时：在时间线里放一张确认卡片，等用户点“允许/拒绝”。
+ * 收尾一次授权申请：从挂起表摘除 → 清定时器（如有） → 更新卡片并广播 → resolve。
+ * 用户点选与服务中断都走这里，保证两条路径的卡片口径一致。
+ */
+function settleAccess(requestId, allow, text) {
+    const pending = pendingAccess.get(requestId);
+    if (!pending)
+        return false;
+    pendingAccess.delete(requestId);
+    if (pending.timer)
+        clearTimeout(pending.timer);
+    const verb = accessVerb(pending.kind);
+    const patch = {
+        accessStatus: allow ? 'granted' : 'denied',
+        text: text || (allow ? '已授权' : '已拒绝') + verb + '：' + pending.path,
+    };
+    getRunner(pending.sessionId).timeline.update(requestId, patch);
+    broadcast({ type: 'item_update', sessionId: pending.sessionId, id: requestId, patch });
+    pending.resolve(allow);
+    return true;
+}
+/**
+ * 模型申请工作空间外目录（read/write）或删除文件（delete）时：在时间线里放一张确认卡片，等用户点「允许/拒绝」。
  * bound 给子会话用：卡片必须落在它自己的时间线里，不能借用「最近活跃会话」。
+ *
+ * 授权**不倒计时**：不设超时定时器，一直等用户选。
+ * 唯一的自动收尾是「本轮运行被中断」（signal）——此时把卡片标为已中断并返回拒绝，避免工具调用永久挂起。
  */
 function makeAccessBroker(bound) {
     return {
-        ask: (target, reason, kind) => new Promise((resolve) => {
+        ask: (target, reason, kind, signal) => new Promise((resolve) => {
             const sessionId = bound || ensureSession(lastSessionId || undefined);
             const runner = getRunner(sessionId);
-            const verb = kind === 'read' ? '读取' : '写入';
+            const verb = accessVerb(kind);
             const item = runner.timeline.add('access', '申请' + verb + '：' + target, {
                 accessPath: target,
                 accessReason: reason,
@@ -326,21 +357,129 @@ function makeAccessBroker(bound) {
                 accessRequestId: '',
             });
             item.accessRequestId = item.id;
-            const timer = setTimeout(() => {
-                pendingAccess.delete(item.id);
-                const patch = { accessStatus: 'denied', text: verb + '授权申请已超时（5 分钟未确认）' };
-                runner.timeline.update(item.id, patch);
-                broadcast({ type: 'item_update', sessionId, id: item.id, patch });
-                resolve(false);
-            }, 5 * 60_000);
-            pendingAccess.set(item.id, { sessionId, path: target, kind, resolve, timer });
+            pendingAccess.set(item.id, { sessionId, path: target, kind, resolve });
             broadcast({ type: 'item_add', sessionId, item });
+            if (signal) {
+                const onAbort = () => {
+                    settleAccess(item.id, false, verb + '授权申请已中断（本轮运行已停止）');
+                };
+                if (signal.aborted)
+                    onAbort();
+                else
+                    signal.addEventListener('abort', onAbort, { once: true });
+            }
         }),
     };
 }
-/** 主会话（全局执行器）的目录授权代理。 */
+const pendingChoices = new Map();
+/**
+ * 选项交互代理：把模型给的候选登记成一张时间线卡片（界面渲染到聊天输入框**上方**的选择面板），
+ * **登记即返回**，不阻塞本轮运行。三条结束路径：用户点选（/api/choice/respond，由该路由负责自动续跑）/
+ * 过期（本函数的定时器）/ 服务重启（withChoiceExpiry 兜底）。
+ */
+function makeChoiceBroker(bound) {
+    return {
+        ask: (req) => {
+            const sessionId = bound || ensureSession(lastSessionId || undefined);
+            const runner = getRunner(sessionId);
+            const item = runner.timeline.add('access', req.question, {
+                accessKind: 'choice',
+                accessStatus: 'pending',
+                accessRequestId: '',
+                choiceOptions: req.options,
+                choiceMultiple: req.multiple,
+                choiceAllowCustom: req.allowCustom,
+                choiceStatus: 'pending',
+                choiceSelected: [],
+            });
+            item.accessRequestId = item.id;
+            const timer = setTimeout(() => {
+                const cur = pendingChoices.get(item.id);
+                if (!cur)
+                    return;
+                pendingChoices.delete(item.id);
+                const patch = {
+                    accessStatus: 'denied',
+                    choiceStatus: 'timeout',
+                    text: req.question + '（选项已过期：' + Math.max(1, Math.round(req.timeoutMs / 60000)) + ' 分钟内未选择）',
+                };
+                runner.timeline.update(item.id, patch);
+                broadcast({ type: 'item_update', sessionId, id: item.id, patch });
+            }, req.timeoutMs);
+            timer.unref?.();
+            pendingChoices.set(item.id, {
+                sessionId,
+                timer,
+                question: req.question,
+                options: req.options,
+                multiple: req.multiple,
+                allowCustom: req.allowCustom,
+            });
+            broadcast({ type: 'item_add', sessionId, item });
+            return { status: 'pending', selected: [], custom: '' };
+        },
+    };
+}
+/** 把用户点选结果包装成一条用户消息（自动续跑时注入或开新一轮） */
+function choiceToUserMessage(question, picked, custom) {
+    const parts = [];
+    if (picked.length > 0)
+        parts.push('选项：' + picked.map((o) => o.label).join('、'));
+    if (custom)
+        parts.push('补充：' + custom);
+    return '【用户已选择】关于「' + question.slice(0, 200) + '」——' + (parts.join('；') || '（未选具体项）') +
+        '\n请按这个选择继续执行，不要再追问同一个问题。';
+}
+/** 起跑一个会话：/api/agent/start 与「选项自动续跑」共用同一套并发上限与启动参数 */
+function startRun(sessionId, prompt, attachments) {
+    const runner = getRunner(sessionId);
+    const running = runningIds();
+    const limit = Math.max(1, getSettings().maxConcurrentRuns);
+    if (running.size >= limit) {
+        return {
+            ok: false,
+            code: 409,
+            error: '并发运行已达上限（' + limit + ' 个会话）：请等其中一个结束，或在设置里调高「并发运行上限」',
+            running: [...running],
+            maxConcurrentRuns: limit,
+        };
+    }
+    const meta = sessions.get(sessionId) ?? sessions.ensureDefault();
+    const isSub = !!meta.parentId;
+    // 子会话并行运行：不占「最近活跃会话」、也不自动改名（名字由父会话给）
+    if (!isSub)
+        lastSessionId = sessionId;
+    void runner.start(prompt, {
+        title: meta.title,
+        recordPath: sessions.recordPath(sessionId),
+        notesPath: sessions.notesPath(sessionId),
+        sharedNotes: isSub,
+        subSession: isSub,
+    }, attachments ?? []).finally(() => {
+        if (!isSub)
+            autoNameSession(sessionId, prompt);
+        broadcastSessions();
+    });
+    return { ok: true };
+}
+/** 把重启/结束后仍然挂着的选项卡片标为失效（否则界面会留下点不动的按钮） */
+function withChoiceExpiry(items) {
+    return items.map((it) => {
+        if (it.kind !== 'access' || it.accessKind !== 'choice' || it.accessStatus !== 'pending')
+            return it;
+        if (pendingChoices.has(it.id))
+            return it;
+        return {
+            ...it,
+            accessStatus: 'denied',
+            choiceStatus: 'timeout',
+            text: it.text + '（选项已失效：服务已重启或本次运行已结束）',
+        };
+    });
+}
 const accessBroker = makeAccessBroker();
 tools.setAccessBroker(accessBroker);
+tools.setChoiceBroker(makeChoiceBroker());
 // ---------------------------------------------------------------- 插件调用审计
 /** 待确认的插件调用：key = 时间线卡片 id */
 const pendingPluginAudits = new Map();
@@ -391,10 +530,25 @@ function pluginState() {
 /**
  * 插件调用审计：每次执行前都在时间线上放一张卡片，写明插件用途、工具、参数与将执行的命令，
  * 等用户点「允许本次 / 本会话允许 / 拒绝」。没有界面或出错时一律拒绝——审计不可绕过。
+ * 审计**不倒计时**：一直等用户选；本轮运行被中断时由 signal 收尾。
  */
+/** 收尾一次插件审计：摘除挂起项 → 更新卡片并广播 → resolve（用户点选与服务中断共用） */
+function settlePluginAudit(requestId, allow, text) {
+    const pending = pendingPluginAudits.get(requestId);
+    if (!pending)
+        return false;
+    pendingPluginAudits.delete(requestId);
+    if (pending.timer)
+        clearTimeout(pending.timer);
+    const patch = { accessStatus: allow ? 'granted' : 'denied', text };
+    getRunner(pending.sessionId).timeline.update(requestId, patch);
+    broadcast({ type: 'item_update', sessionId: pending.sessionId, id: requestId, patch });
+    pending.resolve(allow);
+    return true;
+}
 /** 插件调用审计代理；bound 给子会话用（卡片落它自己的时间线）。 */
 function makePluginAuditor(bound) {
-    return (req) => new Promise((resolve) => {
+    return (req, signal) => new Promise((resolve) => {
         try {
             const sessionId = bound || ensureSession(lastSessionId || undefined);
             const allowed = sessionPluginAllow.get(sessionId);
@@ -426,19 +580,19 @@ function makePluginAuditor(bound) {
                 sessionId, pluginId: req.pluginId, pluginName: req.pluginName, tool: req.tool,
                 args: req.argsJson, command: req.command, decision: 'ask',
             });
-            const timer = setTimeout(() => {
-                pendingPluginAudits.delete(item.id);
-                const patch = {
-                    accessStatus: 'denied',
-                    text: '插件调用审计超时（2 分钟未确认），已拒绝执行：' + req.pluginName + ' / ' + req.tool,
-                };
-                runner.timeline.update(item.id, patch);
-                broadcast({ type: 'item_update', sessionId, id: item.id, patch });
-                logPluginAudit({ sessionId, pluginId: req.pluginId, tool: req.tool, decision: 'timeout' });
-                resolve(false);
-            }, 2 * 60_000);
-            pendingPluginAudits.set(item.id, { sessionId, pluginId: req.pluginId, tool: req.tool, resolve, timer });
+            pendingPluginAudits.set(item.id, { sessionId, pluginId: req.pluginId, tool: req.tool, resolve });
             broadcast({ type: 'item_add', sessionId, item });
+            if (signal) {
+                const onAbort = () => {
+                    if (settlePluginAudit(item.id, false, '插件调用审计已中断（本轮运行已停止）')) {
+                        logPluginAudit({ sessionId, pluginId: req.pluginId, tool: req.tool, decision: 'aborted' });
+                    }
+                };
+                if (signal.aborted)
+                    onAbort();
+                else
+                    signal.addEventListener('abort', onAbort, { once: true });
+            }
         }
         catch {
             // 审计链路自身异常：保守拒绝，绝不静默放行
@@ -459,6 +613,7 @@ function wireSessionExecutor(sessionId) {
     const ex = new ToolExecutor(getSettings(), native, tips);
     ex.shareDesktopState(tools); // 同一台桌面、同一个备份仓库：各会话看到的目标窗口与备份列表一致
     ex.setAccessBroker(makeAccessBroker(sessionId));
+    ex.setChoiceBroker(makeChoiceBroker(sessionId));
     ex.setPluginRegistry(pluginRegistry);
     ex.setPluginAuditor(makePluginAuditor(sessionId));
     ex.setSessionRenamer((id, title) => {
@@ -737,7 +892,10 @@ function currentState(sessionId) {
         },
         plugins: pluginState(),
         // 历史里残留的“待确认”授权卡（进程重启后已无对应会话）标记为失效
-        timeline: runner.timeline.items.map((it) => it.kind === 'access' && it.accessStatus === 'pending' && !pendingAccess.has(it.id) && !pendingPluginAudits.has(it.id)
+        // 选项卡片（accessKind='choice'）的失效判定只在 withChoiceExpiry 里做，这里必须排除，
+        // 否则待作答的选项卡片会被当成「没有对应挂起项的授权申请」而误标为失效
+        timeline: withChoiceExpiry(runner.timeline.items).map((it) => it.kind === 'access' && it.accessKind !== 'choice' && it.accessStatus === 'pending'
+            && !pendingAccess.has(it.id) && !pendingPluginAudits.has(it.id)
             ? { ...it, accessStatus: 'denied', text: it.text + '（申请已失效，请重试）' }
             : it),
         platform: process.platform,
@@ -854,11 +1012,198 @@ function serveFile(req, res, file) {
     return true;
 }
 /** 匿名可访问的接口：登录页自身要用（只需知道有没有设密码、现在是否已登录）。 */
-const AUTH_OPEN_PATHS = new Set(['/api/auth/state', '/api/auth/login']);
+const AUTH_OPEN_PATHS = new Set([
+    '/api/auth/state',
+    '/api/auth/login',
+    '/api/auth/login/totp',
+    '/api/auth/login/webauthn/options',
+    '/api/auth/login/webauthn/verify',
+    '/api/auth/login/2fa',
+]);
 /** 密码登录后的会话令牌仓库（落 <DATA_DIR>/auth_sessions.json，只存 sha256）。 */
 const authSessions = new AuthSessions(path.join(dataDirPath(), 'auth_sessions.json'));
 /** 登录失败节流（纯内存，重启即清）。 */
 const loginThrottle = new LoginThrottle();
+/** 登录因子（Passkey / 安全密钥 / TOTP）与双重认证配置（落 <DATA_DIR>/auth_factors.json）。 */
+const authFactors = new AuthFactorsStore(path.join(dataDirPath(), 'auth_factors.json'));
+/** WebAuthn challenge 仓库（一次性、5 分钟过期、上限 64 条）。 */
+const authChallenges = new ChallengeStore();
+/** 第一因子已通过、等第二因子的短时票据（纯内存，不落盘）。 */
+const pendingTwoFactor = new Map();
+/** 已生成但用户尚未用动态码确认的 TOTP 密钥（内存，10 分钟过期）。 */
+let pendingTotp = null;
+/** 是否配置了「密码以外」的登录因子（决定是否需要登录，而不是直接自动登录）。 */
+function hasExtraFactors() {
+    return authFactors.credentials().length > 0 || !!authFactors.totp();
+}
+/** 是否需要登录：设了密码或配了任何其它因子。 */
+function loginRequired() {
+    return !!getSettings().passwordHash || hasExtraFactors();
+}
+/** 去掉端口与 IPv6 方括号：`[::1]:7800` → `::1`。 */
+function bareHost(host) {
+    return host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+}
+/** 是否是 IP 字面量（IPv4 / IPv6）。 */
+function isIpLiteralHost(hostname) {
+    const h = bareHost(hostname);
+    if (!h)
+        return false;
+    if (h.includes(':'))
+        return true;
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    return !!m && [1, 2, 3, 4].every((i) => Number(m[i]) <= 255);
+}
+/** 回环地址（127.0.0.0/8、::1）——它们总能换成等价的 localhost 访问入口。 */
+function isLoopbackHost(hostname) {
+    const h = bareHost(hostname);
+    return h === '::1' || /^127\./.test(h);
+}
+/** 配置里的 RP ID：只接受主机名形态（去协议 / 端口 / 路径 / 根点）；非法返回空串（回退自动推导）。 */
+function parseRpId(raw) {
+    const s = String(raw || '').trim().toLowerCase()
+        .replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
+        .replace(/[/?#].*$/, '')
+        .replace(/:\d+$/, '')
+        .replace(/\.+$/, '');
+    if (!s || s.length > 253)
+        return '';
+    if (s === 'localhost')
+        return s;
+    if (isIpLiteralHost(s))
+        return '';
+    const labels = s.split('.');
+    if (labels.length < 2)
+        return '';
+    if (!labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l)))
+        return '';
+    return s;
+}
+/** 配置里的允许来源：每行或逗号一个 origin（可省略协议，默认 https），非法项丢弃。 */
+function parseAllowedOrigins(raw) {
+    const out = [];
+    for (const item of String(raw || '').split(/[\n,]/)) {
+        const v = item.trim().toLowerCase();
+        if (!v || v.length > 200)
+            continue;
+        const withScheme = /^[a-z][a-z0-9+.-]*:\/\//.test(v) ? v : 'https://' + v;
+        if (!/^https?:\/\/[^\s/?#]+$/i.test(withScheme))
+            continue;
+        const norm = normalizeOrigin(withScheme);
+        if (!out.includes(norm))
+            out.push(norm);
+    }
+    return out.slice(0, 12);
+}
+/**
+ * WebAuthn 的 rpId、可接受的 origin，以及「当前访问地址能不能用 WebAuthn」。
+ *
+ * rpId 默认取请求 Host 的主机名；设置里配了 webauthnRpId 就用配置值（多子域共用一套凭据的前提）。
+ * origin 默认接受当前地址的 http/https 两种写法；配了 webauthnOrigins 就只认列表里的地址。
+ *
+ * supported 判的是**浏览器侧**的硬限制（实测 Chrome 157：在 IP 字面量 origin 上调用
+ * navigator.credentials.create/get，无论 rp.id 取 IP、localhost、空串还是省略，一律抛
+ * SecurityError「This is an invalid domain.」）。所以这类地址不是「rpId 怎么拼」能救的，
+ * 只能引导用户换访问入口；服务端提前讲清楚，避免用户只看到英文报错。
+ */
+function webAuthnContext(req) {
+    const host = String(req.headers.host || '127.0.0.1').trim().toLowerCase();
+    const hostname = host.replace(/:\d+$/, '');
+    const plain = bareHost(host);
+    const https = !!req.socket.encrypted
+        || /^https$/i.test(String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim());
+    const portMatch = /:(\d+)$/.exec(host);
+    const portSuffix = portMatch ? portMatch[0] : '';
+    const currentOrigin = (https ? 'https://' : 'http://') + host;
+    const settings = getSettings();
+    const configuredRpId = parseRpId(settings.webauthnRpId);
+    const configuredOrigins = parseAllowedOrigins(settings.webauthnOrigins);
+    const rpId = configuredRpId || hostname;
+    const origin = configuredOrigins.length > 0 ? configuredOrigins : ['http://' + host, 'https://' + host];
+    const base = { rpId, origin, configuredRpId, currentOrigin };
+    // 1) IP 字面量：浏览器一律拒绝，任何配置都救不了
+    if (isIpLiteralHost(plain)) {
+        let suggestedUrl = '';
+        let tail = '请改用 HTTPS 域名访问。';
+        if (configuredRpId && configuredRpId !== 'localhost') {
+            tail = '请改用 https://' + configuredRpId + portSuffix + ' 访问（把该域名解析到本机并配好 HTTPS）。';
+        }
+        else if (isLoopbackHost(plain)) {
+            suggestedUrl = (https ? 'https' : 'http') + '://localhost' + portSuffix;
+            tail = '请改用 ' + suggestedUrl + ' 访问后再试。';
+        }
+        return {
+            ...base,
+            supported: false,
+            hint: '浏览器不允许在 IP 地址（' + plain + '）上使用 Passkey / 安全密钥：WebAuthn 要求 rp.id 是有效域名，IP 会被判为非法域。' + tail,
+            suggestedUrl,
+        };
+    }
+    // 2) 配了 RP ID，但当前域名不在它名下（浏览器只认 RP ID 本身及其子域）
+    if (configuredRpId && hostname !== configuredRpId && !hostname.endsWith('.' + configuredRpId)) {
+        return {
+            ...base,
+            supported: false,
+            hint: '当前访问地址（' + hostname + '）不在 RP ID（' + configuredRpId + '）名下：浏览器只允许 RP ID 等于访问域名本身或它的子域。'
+                + '请改用 https://' + configuredRpId + portSuffix + ' 访问，或把设置里的 RP ID 改回 ' + hostname + '。',
+            suggestedUrl: '',
+        };
+    }
+    // 3) 配了允许来源，但当前地址不在列表里（注册会成功、校验必失败，提前拦住）
+    if (configuredOrigins.length > 0 && !sameOrigin(currentOrigin, configuredOrigins)) {
+        return {
+            ...base,
+            supported: false,
+            hint: '当前地址（' + currentOrigin + '）不在「允许来源」列表里：注册/登录会因 origin 不匹配被拒绝。'
+                + '请把它加进设置的允许来源，或改用列表里的地址访问。',
+            suggestedUrl: '',
+        };
+    }
+    // 4) 非安全上下文：https 或 localhost 才能用（显式写进允许来源的地址视为用户已确认可用）
+    const trustedByConfig = configuredOrigins.length > 0 && sameOrigin(currentOrigin, configuredOrigins);
+    if (!https && plain !== 'localhost' && !trustedByConfig) {
+        return {
+            ...base,
+            supported: false,
+            hint: 'Passkey / 安全密钥要求安全上下文：请用 https:// 访问，或改用 http://localhost' + portSuffix + ' 访问。',
+            suggestedUrl: '',
+        };
+    }
+    return { ...base, supported: true, hint: '', suggestedUrl: '' };
+}
+/** 把「第一因子已通过」转换成响应体：2FA 开启时发票据，否则直接发令牌。 */
+function afterFirstFactor(req, res, method) {
+    const twoFactor = authFactors.twoFactor();
+    if (twoFactor.enabled && method !== twoFactor.second) {
+        const ticket = crypto.randomBytes(24).toString('hex');
+        pendingTwoFactor.clear();
+        pendingTwoFactor.set(ticket, { exp: Date.now() + 120_000, method, ip: clientKey(req) });
+        json(res, 200, {
+            ok: false,
+            need2fa: true,
+            ticket,
+            firstMethod: method,
+            second: twoFactor.second,
+            expiresIn: 120,
+        });
+        return;
+    }
+    loginThrottle.reset(clientKey(req));
+    const token = authSessions.issue();
+    json(res, 200, { ok: true, token, passwordSet: !!getSettings().passwordHash });
+}
+/** 取并消费 2FA 票据（一次性、120 秒、来源地址必须一致）。 */
+function takeTwoFactorTicket(ticket, ip) {
+    const hit = pendingTwoFactor.get(ticket);
+    if (!hit)
+        return null;
+    pendingTwoFactor.delete(ticket);
+    if (hit.exp <= Date.now())
+        return null;
+    if (hit.ip !== ip)
+        return null;
+    return hit;
+}
 /** 取请求携带的令牌：Authorization: Bearer 优先，其次 ?token=（EventSource / <img> 无法带 header）。 */
 function requestToken(req, url) {
     const header = (req.headers.authorization || '').trim();
@@ -872,15 +1217,14 @@ function clientKey(req) {
 }
 function authorized(req, url) {
     const token = requestToken(req, url);
-    const passwordSet = !!getSettings().passwordHash;
     // 1) 环境变量令牌（CONTINUOUS_AGENT_TOKEN）始终有效，向后兼容
     if (TOKEN && token === TOKEN)
         return true;
-    // 2) 密码登录换来的会话令牌
+    // 2) 登录换来的会话令牌
     if (authSessions.check(token))
         return true;
-    // 3) 既没设环境令牌也没设密码 = 自动登录
-    if (!TOKEN && !passwordSet)
+    // 3) 既没设环境令牌、也没配任何登录因子 = 自动登录
+    if (!TOKEN && !loginRequired())
         return true;
     return false;
 }
@@ -930,12 +1274,33 @@ const server = http.createServer(async (req, res) => {
         // ---- 状态与事件 ----
         // ---- 访问密码（登录）----
         if (req.method === 'GET' && pathname === '/api/auth/state') {
+            const ctx = webAuthnContext(req);
+            const passwordSet = !!getSettings().passwordHash;
+            const factorState = authFactors.summary(passwordSet);
             json(res, 200, {
-                passwordSet: !!getSettings().passwordHash,
+                passwordSet,
                 authenticated: authorized(req, url),
                 envToken: !!TOKEN,
                 minLength: PASSWORD_MIN_LENGTH,
                 sessions: authSessions.count(),
+                // 公开视图：登录页需要知道「有哪些方式可用」，但不暴露凭据 id/label 与公钥
+                loginRequired: loginRequired(),
+                factors: {
+                    firstFactors: factorState.firstFactors,
+                    secondFactors: factorState.secondFactors,
+                    totpEnabled: factorState.totp.enabled,
+                    twoFactor: factorState.twoFactor,
+                },
+                // WebAuthn 环境：当前生效的 RP ID / 允许来源（给客户端做中文引导；不含任何凭据信息）
+                webauthn: {
+                    rpId: ctx.rpId,
+                    origins: ctx.origin,
+                    configuredRpId: ctx.configuredRpId,
+                    currentOrigin: ctx.currentOrigin,
+                    supported: ctx.supported,
+                    hint: ctx.hint,
+                    suggestedUrl: ctx.suggestedUrl,
+                },
             });
             return;
         }
@@ -949,14 +1314,19 @@ const server = http.createServer(async (req, res) => {
             const body = await readBody(req, 8 * 1024);
             const password = typeof body?.password === 'string' ? body.password.slice(0, PASSWORD_MAX_LENGTH) : '';
             const stored = getSettings().passwordHash;
-            if (stored && !verifyPassword(password, stored)) {
+            if (!stored) {
+                // 没设密码就不存在「密码登录」这条通道：否则配了其它因子时，任意密码都能换到令牌。
+                json(res, 400, { error: '尚未设置访问密码，请改用其它登录方式' });
+                return;
+            }
+            if (!verifyPassword(password, stored)) {
                 loginThrottle.fail(key);
                 json(res, 401, { error: '密码不正确' });
                 return;
             }
             loginThrottle.reset(key);
-            const token = authSessions.issue();
-            json(res, 200, { ok: true, token, passwordSet: !!stored });
+            // 第一因子通过后统一走 afterFirstFactor：开了双重认证就只发二次验证票据，第二因子通过才给令牌。
+            afterFirstFactor(req, res, 'password');
             return;
         }
         if (req.method === 'POST' && pathname === '/api/auth/logout') {
@@ -983,6 +1353,344 @@ const server = http.createServer(async (req, res) => {
             authSessions.revokeAll();
             const token = authSessions.issue();
             json(res, 200, { ok: true, passwordSet: !!next, token });
+            return;
+        }
+        // ---- 登录因子：Passkey / 安全密钥 / TOTP / 双重认证 ----
+        if (req.method === 'GET' && pathname === '/api/auth/factors') {
+            json(res, 200, {
+                ...authFactors.summary(!!getSettings().passwordHash),
+                remainingRecoveryCodes: authFactors.remainingRecoveryCodes(),
+            });
+            return;
+        }
+        // 注册新因子第一步：下发 challenge（浏览器用它调 navigator.credentials.create）
+        if (req.method === 'POST' && pathname === '/api/auth/factors/register/options') {
+            const body = await readBody(req, 8 * 1024);
+            const kind = body?.kind === 'passkey' ? 'passkey' : 'webauthn';
+            const ctx = webAuthnContext(req);
+            const account = (getSettings().userName || '').trim() || '本机用户';
+            json(res, 200, {
+                kind,
+                challenge: authChallenges.issue('register'),
+                rpId: ctx.rpId,
+                configuredRpId: ctx.configuredRpId,
+                currentOrigin: ctx.currentOrigin,
+                supported: ctx.supported,
+                hint: ctx.hint,
+                suggestedUrl: ctx.suggestedUrl,
+                rpName: 'ContinuousAgent',
+                userId: crypto.randomBytes(16).toString('base64url'),
+                userName: account,
+                userDisplayName: account,
+                excludeCredentials: authFactors.credentials().map((c) => ({ id: c.id, type: 'public-key' })),
+                timeout: 60000,
+            });
+            return;
+        }
+        // 注册新因子第二步：校验 attestation 并保存公钥
+        if (req.method === 'POST' && pathname === '/api/auth/factors/register/verify') {
+            const body = await readBody(req, 256 * 1024);
+            const kind = body?.kind === 'passkey' ? 'passkey' : 'webauthn';
+            const challenge = typeof body?.challenge === 'string' ? body.challenge : '';
+            if (!challenge || !authChallenges.consume(challenge, 'register')) {
+                json(res, 400, { error: 'challenge 无效或已过期，请重新开始注册' });
+                return;
+            }
+            const ctx = webAuthnContext(req);
+            const result = verifyRegistration({
+                clientDataJSON: typeof body?.clientDataJSON === 'string' ? body.clientDataJSON : '',
+                attestationObject: typeof body?.attestationObject === 'string' ? body.attestationObject : '',
+                challenge,
+                origin: ctx.origin,
+                rpId: ctx.rpId,
+            });
+            if (!result.ok || !result.credential) {
+                json(res, 400, { error: result.error || '注册校验失败' });
+                return;
+            }
+            const fallbackLabel = kind === 'passkey' ? '本机 Passkey' : '安全密钥';
+            const label = (typeof body?.label === 'string' ? body.label.trim().slice(0, 40) : '') || fallbackLabel;
+            // 记录「加因子之前是否需要登录」：首次配置时由自动登录变成需要登录，
+            // 此时浏览器还没有令牌，需一并签发，否则后续 /api/auth/2fa、/api/settings 会 401。
+            const needLoginBefore = loginRequired();
+            const saved = authFactors.addCredential({
+                id: result.credential.id,
+                publicKeyJwk: result.credential.publicKeyJwk,
+                alg: result.credential.alg,
+                counter: result.credential.counter,
+                kind,
+                label,
+            });
+            json(res, 200, {
+                ok: true,
+                credential: { id: saved.id, kind: saved.kind, label: saved.label },
+                factors: authFactors.summary(!!getSettings().passwordHash),
+                ...(needLoginBefore ? {} : { token: authSessions.issue() }),
+            });
+            return;
+        }
+        if (req.method === 'POST' && pathname === '/api/auth/factors/remove') {
+            const body = await readBody(req, 16 * 1024);
+            const id = typeof body?.id === 'string' ? body.id.trim() : '';
+            if (!id) {
+                json(res, 400, { error: '缺少凭据 id' });
+                return;
+            }
+            const ok = authFactors.removeCredential(id);
+            json(res, ok ? 200 : 404, { ok, factors: authFactors.summary(!!getSettings().passwordHash) });
+            return;
+        }
+        // TOTP 第一步：生成密钥（先不落盘，等用户输入一次正确动态码才启用）
+        if (req.method === 'POST' && pathname === '/api/auth/totp/setup') {
+            const secret = generateTotpSecret();
+            const account = (getSettings().userName || '').trim() || '本机用户';
+            const recovery = generateRecoveryCodes();
+            pendingTotp = { secret, account, recovery, exp: Date.now() + 10 * 60_000 };
+            json(res, 200, {
+                ok: true,
+                secret,
+                uri: totpUri({ secret, account, issuer: 'ContinuousAgent' }),
+                digits: TOTP_DIGITS,
+                period: 30,
+                recoveryCodes: recovery,
+            });
+            return;
+        }
+        // TOTP 第二步：用一次正确动态码确认后落盘
+        if (req.method === 'POST' && pathname === '/api/auth/totp/enable') {
+            const body = await readBody(req, 8 * 1024);
+            if (!pendingTotp || pendingTotp.exp <= Date.now()) {
+                json(res, 400, { error: '密钥已过期或尚未生成，请重新开始' });
+                return;
+            }
+            const check = verifyTotp(pendingTotp.secret, typeof body?.code === 'string' ? body.code : '', { lastStep: 0 });
+            if (!check.ok || typeof check.step !== 'number') {
+                json(res, 400, { error: check.error || '动态码不正确' });
+                return;
+            }
+            const needLoginBeforeTotp = loginRequired();
+            authFactors.setTotp(pendingTotp.secret, pendingTotp.account, pendingTotp.recovery);
+            authFactors.markTotpStep(check.step);
+            pendingTotp = null;
+            json(res, 200, {
+                ok: true,
+                factors: authFactors.summary(!!getSettings().passwordHash),
+                ...(needLoginBeforeTotp ? {} : { token: authSessions.issue() }),
+            });
+            return;
+        }
+        if (req.method === 'POST' && pathname === '/api/auth/totp/disable') {
+            authFactors.clearTotp();
+            pendingTotp = null;
+            json(res, 200, { ok: true, factors: authFactors.summary(!!getSettings().passwordHash) });
+            return;
+        }
+        // 双重认证开关：second 必须已经配置，且不能与「唯一的第一因子」相同
+        if (req.method === 'POST' && pathname === '/api/auth/2fa') {
+            const body = await readBody(req, 16 * 1024);
+            const enabled = body?.enabled === true;
+            const rawSecond = typeof body?.second === 'string' ? body.second : '';
+            const second = rawSecond === 'totp' || rawSecond === 'passkey' || rawSecond === 'webauthn' ? rawSecond : null;
+            if (enabled && !second) {
+                json(res, 400, { error: '请指定第二种验证方式' });
+                return;
+            }
+            const next = authFactors.setTwoFactor(enabled, second || authFactors.twoFactor().second);
+            if (!next) {
+                json(res, 400, { error: '该方式尚未配置，无法作为第二种验证方式' });
+                return;
+            }
+            json(res, 200, { ok: true, twoFactor: next, factors: authFactors.summary(!!getSettings().passwordHash) });
+            return;
+        }
+        // 登录第一因子：TOTP 动态口令
+        if (req.method === 'POST' && pathname === '/api/auth/login/totp') {
+            const key = clientKey(req);
+            if (!loginThrottle.allow(key)) {
+                const wait = loginThrottle.retryAfterSeconds(key);
+                json(res, 429, { error: '尝试次数过多，请 ' + wait + ' 秒后再试', retryAfter: wait });
+                return;
+            }
+            const record = authFactors.totp();
+            if (!record) {
+                json(res, 400, { error: '尚未配置 TOTP 动态口令' });
+                return;
+            }
+            const twoFactor = authFactors.twoFactor();
+            if (twoFactor.enabled && twoFactor.second === 'totp') {
+                json(res, 400, { error: 'TOTP 已被设为第二因子，请改用密码或 Passkey 登录' });
+                return;
+            }
+            const body = await readBody(req, 8 * 1024);
+            const check = verifyTotp(record.secret, typeof body?.code === 'string' ? body.code : '', { lastStep: record.lastStep });
+            if (!check.ok || typeof check.step !== 'number') {
+                loginThrottle.fail(key);
+                json(res, 401, { error: check.error || '动态码不正确' });
+                return;
+            }
+            authFactors.markTotpStep(check.step);
+            afterFirstFactor(req, res, 'totp');
+            return;
+        }
+        // 登录第一因子（或第二因子）的 WebAuthn options
+        if (req.method === 'POST' && pathname === '/api/auth/login/webauthn/options') {
+            const body = await readBody(req, 8 * 1024);
+            const scope = body?.scope === 'twofactor' ? 'twofactor' : 'login';
+            const want = body?.kind === 'passkey' || body?.kind === 'webauthn' ? body.kind : '';
+            let creds = authFactors.credentials().filter((c) => (want ? c.kind === want : true));
+            if (scope === 'twofactor') {
+                const second = authFactors.twoFactor().second;
+                creds = creds.filter((c) => c.kind === second);
+            }
+            if (creds.length === 0) {
+                json(res, 400, { error: '该方式还没有注册任何凭据' });
+                return;
+            }
+            const ctx = webAuthnContext(req);
+            json(res, 200, {
+                scope,
+                challenge: authChallenges.issue(scope),
+                rpId: ctx.rpId,
+                configuredRpId: ctx.configuredRpId,
+                currentOrigin: ctx.currentOrigin,
+                supported: ctx.supported,
+                hint: ctx.hint,
+                suggestedUrl: ctx.suggestedUrl,
+                allowCredentials: creds.map((c) => ({ id: c.id, type: 'public-key' })),
+                userVerification: 'preferred',
+                timeout: 60000,
+            });
+            return;
+        }
+        // 登录第一因子：Passkey / 安全密钥断言校验
+        if (req.method === 'POST' && pathname === '/api/auth/login/webauthn/verify') {
+            const key = clientKey(req);
+            if (!loginThrottle.allow(key)) {
+                const wait = loginThrottle.retryAfterSeconds(key);
+                json(res, 429, { error: '尝试次数过多，请 ' + wait + ' 秒后再试', retryAfter: wait });
+                return;
+            }
+            const body = await readBody(req, 128 * 1024);
+            const credentialId = typeof body?.credentialId === 'string' ? body.credentialId : '';
+            const stored = authFactors.findCredential(credentialId);
+            if (!stored) {
+                loginThrottle.fail(key);
+                json(res, 401, { error: '该凭据尚未注册' });
+                return;
+            }
+            const challenge = typeof body?.challenge === 'string' ? body.challenge : '';
+            if (!challenge || !authChallenges.consume(challenge, 'login')) {
+                json(res, 400, { error: 'challenge 无效或已过期，请重新登录' });
+                return;
+            }
+            const twoFactor = authFactors.twoFactor();
+            if (twoFactor.enabled && twoFactor.second === stored.kind) {
+                json(res, 400, { error: '该方式已被设为第二因子，请换一种第一因子登录' });
+                return;
+            }
+            const ctx = webAuthnContext(req);
+            const result = verifyAssertion({
+                credentialId: stored.id,
+                clientDataJSON: typeof body?.clientDataJSON === 'string' ? body.clientDataJSON : '',
+                authenticatorData: typeof body?.authenticatorData === 'string' ? body.authenticatorData : '',
+                signature: typeof body?.signature === 'string' ? body.signature : '',
+                credential: stored,
+                challenge,
+                origin: ctx.origin,
+                rpId: ctx.rpId,
+            });
+            if (!result.ok) {
+                loginThrottle.fail(key);
+                json(res, 401, { error: result.error || '安全密钥校验失败' });
+                return;
+            }
+            authFactors.markCredentialUsed(stored.id, typeof result.counter === 'number' ? result.counter : stored.counter);
+            afterFirstFactor(req, res, stored.kind);
+            return;
+        }
+        // 登录第二因子：动态码 / 恢复码 / WebAuthn 断言
+        if (req.method === 'POST' && pathname === '/api/auth/login/2fa') {
+            const key = clientKey(req);
+            if (!loginThrottle.allow(key)) {
+                const wait = loginThrottle.retryAfterSeconds(key);
+                json(res, 429, { error: '尝试次数过多，请 ' + wait + ' 秒后再试', retryAfter: wait });
+                return;
+            }
+            const body = await readBody(req, 256 * 1024);
+            const pending = takeTwoFactorTicket(typeof body?.ticket === 'string' ? body.ticket : '', key);
+            if (!pending) {
+                loginThrottle.fail(key);
+                json(res, 400, { error: '验证票据无效或已过期，请重新登录' });
+                return;
+            }
+            if (pending.method === authFactors.twoFactor().second) {
+                json(res, 400, { error: '第一因子与第二因子相同，请在设置里调整双重认证配置' });
+                return;
+            }
+            const hasAssertion = typeof body?.clientDataJSON === 'string' && !!body.clientDataJSON;
+            if (hasAssertion) {
+                const stored = authFactors.findCredential(typeof body?.credentialId === 'string' ? body.credentialId : '');
+                if (!stored) {
+                    loginThrottle.fail(key);
+                    json(res, 401, { error: '该凭据尚未注册' });
+                    return;
+                }
+                const challenge = typeof body?.challenge === 'string' ? body.challenge : '';
+                if (!challenge || !authChallenges.consume(challenge, 'twofactor')) {
+                    json(res, 400, { error: 'challenge 无效或已过期，请重试' });
+                    return;
+                }
+                const ctx = webAuthnContext(req);
+                const result = verifyAssertion({
+                    credentialId: stored.id,
+                    clientDataJSON: body.clientDataJSON,
+                    authenticatorData: typeof body?.authenticatorData === 'string' ? body.authenticatorData : '',
+                    signature: typeof body?.signature === 'string' ? body.signature : '',
+                    credential: stored,
+                    challenge,
+                    origin: ctx.origin,
+                    rpId: ctx.rpId,
+                });
+                if (!result.ok) {
+                    loginThrottle.fail(key);
+                    json(res, 401, { error: result.error || '安全密钥校验失败' });
+                    return;
+                }
+                authFactors.markCredentialUsed(stored.id, typeof result.counter === 'number' ? result.counter : stored.counter);
+            }
+            else {
+                const code = typeof body?.code === 'string' ? body.code.trim() : '';
+                if (!code) {
+                    json(res, 400, { error: '请提交动态码或使用安全密钥' });
+                    return;
+                }
+                // 恢复码优先（一次性），失败再按 TOTP 动态码校验
+                let passed = authFactors.consumeRecoveryCode(code);
+                if (!passed) {
+                    const record = authFactors.totp();
+                    if (!record) {
+                        loginThrottle.fail(key);
+                        json(res, 401, { error: '动态码不正确' });
+                        return;
+                    }
+                    const check = verifyTotp(record.secret, code, { lastStep: record.lastStep });
+                    if (!check.ok || typeof check.step !== 'number') {
+                        loginThrottle.fail(key);
+                        json(res, 401, { error: check.error || '动态码不正确' });
+                        return;
+                    }
+                    authFactors.markTotpStep(check.step);
+                    passed = true;
+                }
+                if (!passed) {
+                    loginThrottle.fail(key);
+                    json(res, 401, { error: '动态码不正确' });
+                    return;
+                }
+            }
+            loginThrottle.reset(key);
+            const token = authSessions.issue();
+            json(res, 200, { ok: true, token, passwordSet: !!getSettings().passwordHash });
             return;
         }
         // ---- 目录浏览（初始化向导选工作空间）----
@@ -1153,6 +1861,13 @@ const server = http.createServer(async (req, res) => {
             accessGrants.delete(id);
             readAccessGrants.delete(id);
             sessionPluginAllow.delete(id);
+            // 会话删了：它名下还没点选的选项面板一并失效（否则界面会留点不动的东西）
+            for (const [choiceId, pending] of pendingChoices) {
+                if (pending.sessionId !== id)
+                    continue;
+                clearTimeout(pending.timer);
+                pendingChoices.delete(choiceId);
+            }
             persistTimers.get(id) && clearTimeout(persistTimers.get(id));
             persistTimers.delete(id);
             sessions.remove(id);
@@ -1372,33 +2087,16 @@ const server = http.createServer(async (req, res) => {
                 json(res, 400, { error: '无法插入消息（该会话可能已结束，请重新提交）' });
                 return;
             }
-            // 并发上限：多个会话可以同时跑，但要有上限，否则会同时争用同一目标窗口 / 同一批文件
-            const running = runningIds();
-            const limit = Math.max(1, getSettings().maxConcurrentRuns);
-            if (running.size >= limit) {
-                json(res, 409, {
-                    error: '并发运行已达上限（' + limit + ' 个会话）：请等其中一个结束，或在设置里调高「并发运行上限」',
-                    running: [...running],
-                    maxConcurrentRuns: limit,
+            // 并发上限 / 起跑逻辑与「选项自动续跑」共用，避免两处口径分叉
+            const started = startRun(sessionId, prompt, attachments);
+            if (!started.ok) {
+                json(res, started.code || 409, {
+                    error: started.error,
+                    running: started.running,
+                    maxConcurrentRuns: started.maxConcurrentRuns,
                 });
                 return;
             }
-            const meta = sessions.get(sessionId) ?? sessions.ensureDefault();
-            const isSub = !!meta.parentId;
-            // 子会话并行运行：不占「最近活跃会话」、也不自动改名（名字由父会话给）
-            if (!isSub)
-                lastSessionId = sessionId;
-            void runner.start(prompt, {
-                title: meta.title,
-                recordPath: sessions.recordPath(sessionId),
-                notesPath: sessions.notesPath(sessionId),
-                sharedNotes: isSub,
-                subSession: isSub,
-            }, attachments).finally(() => {
-                if (!isSub)
-                    autoNameSession(sessionId, prompt);
-                broadcastSessions();
-            });
             json(res, 200, { ok: true, sessionId });
             return;
         }
@@ -1455,15 +2153,13 @@ const server = http.createServer(async (req, res) => {
             const allow = body?.allow === true;
             const pending = pendingAccess.get(requestId);
             if (!pending) {
-                json(res, 404, { error: '该授权申请已过期或不存在' });
+                json(res, 404, { error: '该授权申请已失效或不存在（服务可能已重启，请重新发起）' });
                 return;
             }
-            pendingAccess.delete(requestId);
-            clearTimeout(pending.timer);
             const sessionId = pending.sessionId;
-            const runner = getRunner(sessionId);
-            const verb = pending.kind === 'read' ? '读取' : '写入';
-            if (allow) {
+            const verb = accessVerb(pending.kind);
+            // 删除授权是一次一议，不写进目录白名单
+            if (allow && pending.kind !== 'delete') {
                 const list = (pending.kind === 'read' ? readGrantsFor(sessionId) : grantsFor(sessionId)).slice();
                 if (!list.some((p) => p.toLowerCase() === pending.path.toLowerCase()))
                     list.push(pending.path);
@@ -1476,12 +2172,7 @@ const server = http.createServer(async (req, res) => {
                 // 只刷新「被批准的这个会话」及其子孙会话的执行器：其它会话不该拿到这次授权
                 refreshGrants(sessionId);
             }
-            const patch = allow
-                ? { accessStatus: 'granted', text: '已授权' + verb + '：' + pending.path }
-                : { accessStatus: 'denied', text: '已拒绝' + verb + '：' + pending.path };
-            runner.timeline.update(requestId, patch);
-            broadcast({ type: 'item_update', sessionId, id: requestId, patch });
-            pending.resolve(allow);
+            settleAccess(requestId, allow, (allow ? '已授权' : '已拒绝') + verb + '：' + pending.path);
             const scope = grantScope(sessionId);
             json(res, 200, {
                 ok: true,
@@ -1493,6 +2184,77 @@ const server = http.createServer(async (req, res) => {
             return;
         }
         // ---- 插件 ----
+        // ---- 选项卡片响应（用户在界面上点选）----
+        if (req.method === 'POST' && pathname === '/api/choice/respond') {
+            const body = await readBody(req);
+            const requestId = typeof body?.requestId === 'string' ? body.requestId : '';
+            const pending = pendingChoices.get(requestId);
+            if (!pending) {
+                json(res, 404, { error: '该选项请求已失效或不存在' });
+                return;
+            }
+            const picked = [];
+            const rawSelected = Array.isArray(body?.selected) ? body.selected : [];
+            for (const v of rawSelected) {
+                const key = typeof v === 'string' ? v.trim() : '';
+                if (!key)
+                    continue;
+                const hit = pending.options.find((o) => o.label === key || (o.value && o.value === key));
+                if (hit && !picked.some((p) => p.label === hit.label))
+                    picked.push(hit);
+                if (!pending.multiple && picked.length >= 1)
+                    break;
+            }
+            const customRaw = pending.allowCustom && typeof body?.custom === 'string' ? body.custom.trim() : '';
+            const custom = customRaw.slice(0, 2000);
+            if (picked.length === 0 && !custom) {
+                json(res, 400, {
+                    error: '请选择一个选项（或填写自定义内容）',
+                    options: pending.options.map((o) => o.label),
+                    multiple: pending.multiple,
+                });
+                return;
+            }
+            const patch = {
+                accessStatus: 'granted',
+                choiceStatus: 'answered',
+                choiceSelected: picked.map((o) => o.label),
+                text: pending.question,
+            };
+            if (custom)
+                patch.choiceCustomText = custom;
+            pendingChoices.delete(requestId);
+            clearTimeout(pending.timer);
+            const runner = getRunner(pending.sessionId);
+            runner.timeline.update(requestId, patch);
+            broadcast({ type: 'item_update', sessionId: pending.sessionId, id: requestId, patch });
+            // 服务端自动带着选择续跑：页面关掉也不影响（在跑就注入，空闲就新起一轮）
+            const answerText = choiceToUserMessage(pending.question, picked, custom);
+            let mode = 'started';
+            let warning = '';
+            if (runner.isRunning) {
+                const injected = runner.injectUserMessage(answerText);
+                mode = injected.ok ? 'injected' : 'started';
+            }
+            if (mode === 'started') {
+                const started = startRun(pending.sessionId, answerText);
+                if (!started.ok) {
+                    mode = 'blocked';
+                    warning = started.error || '无法自动继续';
+                    runner.timeline.add('system', '选项已记录，但自动继续失败：' + warning + '（可手动发一条消息继续）');
+                    broadcastSessions();
+                }
+            }
+            json(res, 200, {
+                ok: true,
+                selected: picked.map((o) => o.label),
+                custom,
+                sessionId: pending.sessionId,
+                mode,
+                warning,
+            });
+            return;
+        }
         if (req.method === 'GET' && pathname === '/api/plugins') {
             json(res, 200, pluginState());
             return;
@@ -1553,25 +2315,19 @@ const server = http.createServer(async (req, res) => {
             const decision = body?.decision === 'allow' ? 'allow' : body?.decision === 'session' ? 'session' : 'deny';
             const pending = pendingPluginAudits.get(requestId);
             if (!pending) {
-                json(res, 404, { error: '该审计请求已过期或不存在' });
+                json(res, 404, { error: '该审计请求已失效或不存在（服务可能已重启，请重新发起）' });
                 return;
             }
-            pendingPluginAudits.delete(requestId);
-            clearTimeout(pending.timer);
             const sessionId = pending.sessionId;
-            const runner = getRunner(sessionId);
-            const patch = decision === 'deny'
-                ? { accessStatus: 'denied', text: '已拒绝该插件调用' }
-                : { accessStatus: 'granted', text: decision === 'session' ? '已允许（本会话内该插件不再逐次询问，仍写审计日志）' : '已允许本次调用' };
             if (decision === 'session') {
                 const set = sessionPluginAllow.get(sessionId) || new Set();
                 set.add(pending.pluginId);
                 sessionPluginAllow.set(sessionId, set);
             }
-            runner.timeline.update(requestId, patch);
-            broadcast({ type: 'item_update', sessionId, id: requestId, patch });
             logPluginAudit({ sessionId, pluginId: pending.pluginId, tool: pending.tool, decision: 'user-' + decision });
-            pending.resolve(decision !== 'deny');
+            settlePluginAudit(requestId, decision !== 'deny', decision === 'deny'
+                ? '已拒绝该插件调用'
+                : (decision === 'session' ? '已允许（本会话内该插件不再逐次询问，仍写审计日志）' : '已允许本次调用'));
             json(res, 200, { ok: true });
             return;
         }

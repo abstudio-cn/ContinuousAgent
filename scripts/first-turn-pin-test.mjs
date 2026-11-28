@@ -402,6 +402,7 @@ try {
     continueDelayMs: 300,
     maxTurns: 0,
     historyMaxMessages: 10,
+    historyTriggerMessages: 11,
     clickDelayMs: 0,
     sendScreenshots: false,
     screenshotBurnAfterRead: false,

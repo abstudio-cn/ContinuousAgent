@@ -63,7 +63,9 @@ function safeUrl(raw, kind) {
 }
 /** 行内占位符：保护已生成的片段不被后续行内规则二次处理。 */
 class Slots {
-    items = [];
+    constructor() {
+        this.items = [];
+    }
     add(html) {
         this.items.push(html);
         return '\u0000' + (this.items.length - 1) + '\u0000';
@@ -71,7 +73,7 @@ class Slots {
     restore(text) {
         if (this.items.length === 0)
             return text;
-        return text.replace(SLOT, (_m, idx) => this.items[Number(idx)] ?? '');
+        return text.replace(SLOT, (_m, idx) => { var _a; return (_a = this.items[Number(idx)]) !== null && _a !== void 0 ? _a : ''; });
     }
 }
 /** 行内语法。输入为单行（或已用 \n 连接的段落文本），返回 HTML。 */
@@ -121,7 +123,7 @@ function isBlockStart(line) {
 }
 function codeBlockHtml(lang, codeLines, presetHtml) {
     const langSafe = (lang || '').replace(/[^\w+#.-]/g, '').slice(0, 20);
-    const body = presetHtml ?? codeLines.map((l) => escapeHtml(l)).join('\n');
+    const body = presetHtml !== null && presetHtml !== void 0 ? presetHtml : codeLines.map((l) => escapeHtml(l)).join('\n');
     return '<div class="md-code">' +
         '<div class="md-code-head">' +
         '<span class="md-code-lang">' + (langSafe || 'text') + '</span>' +
@@ -131,12 +133,13 @@ function codeBlockHtml(lang, codeLines, presetHtml) {
         '</div>';
 }
 function parseListItem(line) {
+    var _a, _b;
     const m = LIST_LINE.exec(line);
     if (!m)
         return null;
     const marker = m[2];
     const ordered = /\d/.test(marker);
-    let text = m[4] ?? '';
+    let text = (_a = m[4]) !== null && _a !== void 0 ? _a : '';
     let task = null;
     let checked = false;
     const t = TASK_PREFIX.exec(text);
@@ -146,7 +149,7 @@ function parseListItem(line) {
         text = text.slice(t[0].length);
     }
     return {
-        indent: (m[1] ?? '').replace(/\t/g, '    ').length,
+        indent: ((_b = m[1]) !== null && _b !== void 0 ? _b : '').replace(/\t/g, '    ').length,
         ordered,
         start: ordered ? Number.parseInt(marker, 10) || 1 : 1,
         text,
@@ -234,6 +237,7 @@ function renderTable(head, align, body) {
 }
 /** 把一组（不含空行的连续）行渲染成块级 HTML。流式与全量共用。 */
 function renderBlocks(lines) {
+    var _a;
     const out = [];
     let i = 0;
     while (i < lines.length) {
@@ -246,7 +250,7 @@ function renderBlocks(lines) {
         const fence = FENCE_OPEN.exec(line);
         if (fence) {
             const marker = fence[1];
-            const lang = (fence[2] || '').trim().split(/[ \t]/)[0] ?? '';
+            const lang = (_a = (fence[2] || '').trim().split(/[ \t]/)[0]) !== null && _a !== void 0 ? _a : '';
             const body = [];
             i++;
             while (i < lines.length) {
@@ -389,15 +393,17 @@ function renderBlocks(lines) {
  * 围栏代码块单独维护行缓冲，避免长代码块反复整体转义。
  */
 export class MarkdownStream {
-    /** 已提交块的 HTML。 */
-    committed = [];
-    /** 尚未提交的行（自上一个空行起）。 */
-    buffer = [];
-    /** 未闭合的围栏代码块。 */
-    fence = null;
-    source = '';
-    consumed = 0;
-    finished = false;
+    constructor() {
+        /** 已提交块的 HTML。 */
+        this.committed = [];
+        /** 尚未提交的行（自上一个空行起）。 */
+        this.buffer = [];
+        /** 未闭合的围栏代码块。 */
+        this.fence = null;
+        this.source = '';
+        this.consumed = 0;
+        this.finished = false;
+    }
     /** 接受增长中的全文，返回当前可显示的 HTML（末行按预览渲染）。 */
     push(markdown) {
         const text = (markdown || '').replace(CRLF, '\n');
@@ -434,11 +440,13 @@ export class MarkdownStream {
         this.finished = false;
     }
     consume(body) {
+        var _a;
         const lines = body.split('\n');
         for (let i = 0; i < lines.length - 1; i++)
-            this.line(lines[i] ?? '');
+            this.line((_a = lines[i]) !== null && _a !== void 0 ? _a : '');
     }
     line(raw) {
+        var _a;
         // 注意：不能裁剪行尾空白——行尾两个空格是 Markdown 的硬换行标记
         const line = raw;
         if (this.fence) {
@@ -456,7 +464,7 @@ export class MarkdownStream {
             this.flushBuffer();
             this.fence = {
                 marker: open[1],
-                lang: (open[2] || '').trim().split(/[ \t]/)[0] ?? '',
+                lang: (_a = (open[2] || '').trim().split(/[ \t]/)[0]) !== null && _a !== void 0 ? _a : '',
                 lines: [],
                 html: '',
             };
