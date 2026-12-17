@@ -186,7 +186,7 @@ export interface AppSettings {
   continueDelayMs: number;
   continuePrompt: string;
   maxTurns: number;
-  /** 上下文压缩触发阈值：历史消息数达到该条数后，才按 historyMaxMessages 裁剪保留 */
+  /** 上下文丢失触发阈值：历史消息数达到该条数后，才按 historyMaxMessages 裁剪保留 */
   historyTriggerMessages: number;
   /** 裁剪后保留的历史消息条数（另有首条需求 + 本次任务首轮额外保留） */
   historyMaxMessages: number;

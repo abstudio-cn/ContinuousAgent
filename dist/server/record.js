@@ -53,6 +53,32 @@ export function planNudge(markdown) {
 export function formatCharLimit(maxChars) {
     return maxChars > 0 ? String(maxChars) : '不限';
 }
+/** 工作笔记「接近上限」预警阈值：已用字符达到上限的 80% 时开始提示精简压缩。 */
+export const NOTES_WARN_RATIO = 0.8;
+/**
+ * 工作笔记容量提示：未到阈值（或上限为 0=不限）返回 null。
+ * 达到阈值后文案直接要求模型用 update_work_notes 整份合并去重、精简压缩。
+ */
+export function notesCapacityNotice(used, maxChars) {
+    if (maxChars <= 0 || used < 0)
+        return null;
+    const pct = Math.floor((used / maxChars) * 100);
+    if (used >= maxChars) {
+        return {
+            level: 'full', used, max: maxChars, pct,
+            text: '工作笔记已用 ' + used + '/' + maxChars + ' 字符（已达上限）：继续写入会被拒绝。'
+                + '请立即调用 update_work_notes 整份合并去重、精简压缩（删掉重复与已过期内容，保留关键结论）为更短的完整版本后再继续。',
+        };
+    }
+    if (used >= maxChars * NOTES_WARN_RATIO) {
+        return {
+            level: 'warn', used, max: maxChars, pct,
+            text: '工作笔记已用 ' + used + '/' + maxChars + ' 字符（' + pct + '%，接近上限）：'
+                + '请尽快调用 update_work_notes 整份合并去重、精简压缩（删掉重复与已过期内容）；否则后续追加会被拒绝。',
+        };
+    }
+    return null;
+}
 /** 单个会话的工作记录文件。每次更新整文件覆盖，不保留历史。 */
 export class WorkRecordService {
     filePath;
@@ -210,11 +236,13 @@ export class WorkNotesService {
     /** 同上：markdown 可预先读好传入，省掉一次文件读取。 */
     buildPromptBlock(markdown) {
         const md = markdown ?? this.read();
+        const notice = notesCapacityNotice(md.length, this.maxChars);
         return [
             '<<<CONTINUOUS_AGENT_NOTES_BEGIN>>>',
             '以下是你长期积累的《工作笔记》（Markdown）。它保存跨任务复用的稳定知识：环境与路径约定、常用命令、项目结构、已确认的结论、坑与解法。',
             '笔记不是当前状态，也不是逐轮操作流水；工具实测优先于工作记录，工作记录优先于笔记。',
             '容量：' + md.length + '/' + formatCharLimit(this.maxChars) + ' 字符。新知识用 append_work_notes 追加；接近上限或内容重复时，用 update_work_notes 整份合并去重。',
+            ...(notice ? ['⚠ ' + notice.text] : []),
             '===== WORK_NOTES.md BEGIN =====',
             md.replace(/\s+$/, ''),
             '===== WORK_NOTES.md END =====',

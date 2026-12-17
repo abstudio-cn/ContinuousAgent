@@ -76,7 +76,7 @@ chmod +x start-linux.sh          # 首次使用给执行位
 | WPF 深色 UI / 三栏 | 单页 Web UI：时间线 + 记录/笔记侧栏 + 设置弹窗 |
 | `AgentRunner` 主循环 | `src/server/agent.ts`（同语义：轮次、工具调用、记录强制更新、自动续跑、历史裁剪、指数退避） |
 | `LlmClient` SSE 流式 | `src/server/llm.ts`（`reasoning_content`、tool_calls 增量、图片预算、阅后即焚、token 估算） |
-| `ToolExecutor` + `ToolCatalog` | `src/server/tools.ts`（49 个同名工具、同一套中文描述；另可按场景追加提示） |
+| `ToolExecutor` + `ToolCatalog` | `src/server/tools.ts`（**53 个**同名工具、同一套中文描述；清单按平台裁剪，另可按场景追加提示） |
 | `InputSimulator` / `ScreenCapture` / `WindowManager` / `OcrService` | `scripts/native-host.ps1` + `src/server/native.ts`（PowerShell 常驻进程，行协议 JSON） |
 | Windows DPAPI 存 Key | 只存服务端 `settings.json`，浏览器只见「已保存/未设置」 |
 | SAPI / 云端 TTS / sherpa-onnx | 浏览器 `speechSynthesis` + 云端 `/audio/speech` 代理 |
@@ -104,13 +104,15 @@ ContinuousAgent/
 │   ├── shared/                  # 前后端共用（不含 Node API，客户端一起编译）
 │   │   ├── types.ts
 │   │   ├── prompt.ts            # STATIC_SYSTEM_PROMPT / 记录与笔记模板 / 完成标记
+│   │   ├── prompt-en.ts         # 同一份提示词的英文版（暂未接线，与中文 1:1 同步）
 │   │   ├── pricing.ts           # 输入两段拆分 + 用量计价 + 金额格式化
-│   │   └── scenes.ts            # 八档工具场景的提示词数据（纯数据 + 纯函数）
+│   │   ├── scenes.ts            # 八档工具场景的提示词数据（纯数据 + 纯函数）
+│   │   └── i18n.ts              # 8 语种清单 + 纯函数翻译（key = 中文原文）
 │   ├── server/
 │   │   ├── index.ts             # HTTP + SSE + REST + 静态服务
 │   │   ├── agent.ts             # 主循环 + 时间线 + 提示词装配
 │   │   ├── llm.ts               # OpenAI 兼容流式客户端
-│   │   ├── tools.ts             # 51 个工具调度 + 清单 + 沙箱/授权
+│   │   ├── tools.ts             # 53 个工具调度 + 清单（按平台裁剪）+ 沙箱/授权
 │   │   ├── office.ts            # 办公协同：共享文档 + 待办看板（工作空间 office/）
 │   │   ├── record.ts            # 工作记录 / 笔记服务（按会话路径）+ 开工规划提醒
 │   │   ├── history.ts           # 历史裁剪 + 工具调用配对修复（防 HTTP 400）
@@ -118,16 +120,22 @@ ContinuousAgent/
 │   │   ├── settings.ts          # 设置读写与校验
 │   │   ├── paths.ts             # 路径规范化 + 工作空间沙箱
 │   │   ├── native.ts            # 原生桥客户端（掉线指数退避重连）
+│   │   ├── androidbridge.ts     # Android 本地桥客户端（http 调 App 内 7801）
 │   │   ├── imagestore.ts        # 截图短期存储（SSE 只发 URL）
 │   │   ├── backup.ts            # 改动前自动备份 + 回滚
 │   │   ├── tips.ts              # 全局技巧库（脱敏、拦截、频次、容量淘汰）
 │   │   ├── plugins.ts           # 插件隔离层（清单校验 + 子进程执行 + 审计）
-│   │   └── repeat-guard.ts      # 重复工具调用熔断（滑窗指纹计数）
+│   │   ├── repeat-guard.ts      # 重复工具调用熔断（滑窗指纹计数 + 平台排除集）
+│   │   ├── auth.ts              # 口令认证（scrypt）+ 登录会话与令牌
+│   │   ├── authext.ts           # 双因子：TOTP（防重放）+ 恢复码
+│   │   └── webauthn.ts          # Passkey 登录（零依赖 CBOR/COSE）
 │   └── client/
-│       ├── main.ts              # 时间线渲染、设置面板、事件流、三栏拖拽
+│       ├── main.ts              # 时间线渲染、设置面板、事件流、三栏拖拽、安卓专属布局
 │       ├── markdown.ts          # 轻量 Markdown（先转义再渲染）+ 流式增量渲染
+│       ├── i18n.ts              # 语言状态 + 运行时换语言重绘（缺失回退中文）
+│       ├── locales/             # 7 份字典（en-US / zh-TW / ja-JP / ko-KR / de-DE / fr-FR / es-ES）
 │       └── tts.ts               # 朗读队列
-├── scripts/                     # 原生宿主 + 38 个回归/基准脚本（见「测试」）
+├── scripts/                     # 原生宿主 + 51 个脚本（其中 41 个回归测试，见「测试」）
 │   └── native-host.ps1          # Win32 截图/键鼠/OCR 常驻宿主
 ├── examples/plugins/sys-info/   # 插件示例（拷到 <数据目录>/plugins/ 即可加载）
 └── tools/mock-model.mjs         # 本地 mock 模型（无 Key 时演示/测试）
@@ -137,24 +145,26 @@ ContinuousAgent/
 
 ## 工具清单
 
-共 **51 个**（`buildToolCatalog()` 可数）。旧名 `select_game_window`、`update_game_record` 等仍兼容。
+共 **53 个**（Windows；`buildToolCatalog()` 可数）。**清单按平台裁剪**：Windows 版 53 个，Android 版 51 个（安卓有 `ui_snapshot` / `app_list` / `adb_shell`，没有 `ocr` / 剪贴板读写 / `powershell` / `start_program`），不传平台参数时返回并集 **56 个**。旧名 `select_game_window`、`update_game_record` 等仍兼容。
 
 | 分组 | 工具 |
 | --- | --- |
-| 窗口与视图 | `list_windows`、`select_window`、`get_window_info`、`screenshot`、`screenshot_background`、`ocr`、`ui_snapshot` |
-| 键鼠 | `mouse_move`、`mouse_click`、`mouse_drag`、`scroll`、`key_press`、`key_down`、`key_up`、`type_text` |
+| 窗口与视图 | `list_windows`、`select_window`、`get_window_info`、`screenshot`、`screenshot_background`、`ocr`（桌面）、`ui_snapshot`（手机）、`app_list`（手机） |
+| 键鼠 | `mouse_move`、`mouse_click`、`mouse_drag`、`long_press`、`scroll`、`key_press`、`key_down`、`key_up`、`type_text` |
 | 文件 | `read_file`、`list_directory`、`find_files`、`search_files`、`write_file`、`edit_file`、`apply_patch`、`delete_path`、`view_image` |
-| 命令与网络 | `exec_command`、`exec_output`、`exec_kill`、`web_fetch`、`launch_app`、`process_list`、`clipboard_read`、`clipboard_write` |
+| 命令与网络 | `exec_command`、`exec_output`、`exec_kill`、`powershell`（桌面）、`start_program`（桌面）、`adb_shell`（手机）、`web_fetch`、`launch_app`、`process_list`、`clipboard_read`（桌面）、`clipboard_write`（桌面） |
 | 记录 / 会话 / 设置 | `update_work_record`、`read_work_record`、`update_work_notes`、`append_work_notes`、`read_work_notes`、`rename_session`、`search_sessions`、`set_scene`、`global_tips`、`changed_backup`、`get_environment`、`wait`、`spawn_sub_session`、`sub_session_status` |
 | 办公协同 | `office_doc`、`office_todo` |
 | 权限申请 | `request_write_access`、`request_read_access` |
 
 - 坐标：目标窗口**客户区像素**，左上 (0,0)；截图只用于观察，可能等比缩放。
 - 读：本机任意路径；写/删：仅工作空间；删除进 `<工作空间>/.trash`（7 天可恢复）。
-- 手机端（Android）：截图走 MediaProjection、点击走 AccessibilityService，工具名与桌面一致（`screenshot` / `mouse_click` / `mouse_drag` / `scroll` / `key_press` / `type_text` 等），并多一个 `ui_snapshot`——它直接读系统控件树，返回每个节点的文字、类名、bounds 与可点击中心点，手机上看界面优先用它（比 OCR 和看图猜坐标都准）。两处授权（无障碍 / 屏幕读取）都只能手动开一次，详见 README「手机上跑（Android）」。
+- 手机端（Android）：截图走 MediaProjection、点击走 AccessibilityService，工具名与桌面一致（`screenshot` / `mouse_click` / `mouse_drag` / `long_press` / `scroll` / `key_press` / `type_text` 等），另加三个手机专属工具：`ui_snapshot`——它直接读系统控件树，返回每个节点的文字、类名、bounds 与可点击中心点，手机上看界面优先用它（比 OCR 和看图猜坐标都准）。`app_list` 列出应用名与包名（不用猜包名）、`adb_shell` 在手机上直接执行 shell；`screenshot` 在 Android 上不受重复调用熔断约束（前后对比常要连拍）；给输入框写字有两条通道（无障碍 `SET_TEXT` 与 App 内置的无界面输入法）。两处授权（无障碍 / 屏幕读取）都只能手动开一次，入口在「设置 → 初始化」，详见 README「手机上跑（Android）」。
 - 截图默认转 JPEG(60) 且宽度上限 1280，只带最近 2 张图，读过即焚。`screenshot_background` 只走 `PrintWindow`：不激活窗口、不改前后台与叠放顺序，窗口被遮挡也能拿到它自己的画面；拿到的若是纯色图会明确报错并建议改用 `screenshot`。
 - `read_file` 支持分页：超窗口**不再报错**，而是截到 UTF-8 字符边界与行首，并在末尾提示「[已截断] 本次返回第 A–B 字节（文件共 S 字节），还剩 R 字节，继续读请传 offset=B」；单次上限 1 MB，`offset` 到末尾时提示「[已到末尾]」。
 - `exec_command` 支持 `background` / `wait_ms` 后台执行，配 `exec_output`（取**增量**输出）与 `exec_kill`（Windows 用 `taskkill /T /F`，POSIX 杀整个进程组）。Windows 上是 PowerShell，Linux/macOS 上是 `/bin/sh -lc`。
+- `powershell`（Windows 专属）执行多行脚本：脚本原样落成 UTF-8 BOM 临时文件再用 `-File` 跑，不用在 `-Command` 里拼引号；前置统一 prelude（异常/进度偏好、控制台 UTF-8 输出、`$LASTEXITCODE` 透传为进程退出码），并注入 `Write-Utf8File` 写无 BOM 文件。脚本含多行、中文注释或大量引号时优先用它。
+- `start_program`（Windows 专属）逐项传参启动程序并返回 PID；`wait=true` 时等它结束并透传退出码。与 `launch_app` 的区别是参数不被拼成一整串、能拿到 PID。
 - 会改文件的三个工具（`write_file` 覆盖 / `edit_file` / `apply_patch`）先把原文件备份到 `<工作空间>/changed_backup`，需要时用 `changed_backup {action:'restore', id}` 撤回。
 - 历史检索：`search_sessions`（必填 `query`，可选 `scope=chat|all`、`limit`）——跨会话翻过往对话，用来看「上次类似问题是怎么处理的」；只读，不改任何历史数据。
 - `set_scene`（`scene` 必填：`general`/`coding`/`research`/`chat`/`game`/`slides`/`office`/`security`）只改**当前会话**的工具场景；`global_tips`（`action=add|use|list|remove`）维护跨会话的工具技巧库。
@@ -263,7 +273,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 
 `selftest.mjs` 会检查：原生桥可用、窗口选择、运行结束、无错误项、记录与笔记已更新、工具全部成功。
 
-### 回归脚本索引（`scripts/`，39 个）
+### 回归脚本索引（`scripts/`，41 个 `*-test.mjs`）
 
 | 脚本 | 覆盖 |
 | --- | --- |
@@ -314,7 +324,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 - 独占全屏 / GPU 合成窗口可能截不到图，建议目标应用用无边框窗口。
 - Windows OCR 依赖系统语言包，识别率与字号、缩放有关；截图上限 2400 宽。
 - 浏览器不能注册全局热键，中断只在页面聚焦时有效。
-- 同一时间只允许**一个会话**运行（否则两个会话会抢同一套键鼠），切换会话不会中断正在跑的会话。
+- 多个会话可以同时跑（`maxConcurrentRuns` 默认 3，范围 1~16，超限回 409 并列出正在运行的会话），但**桌面只有一套键鼠**：GUI 操作类任务并行会互相抢，建议同一时间只让一个会话动手；切换会话不会中断正在跑的会话。
 - 执行中的消息插入是「下一轮请求生效」：当前轮请求已经发出，无法中途改它的上下文；界面文案也按这个口径写。
 - 历史检索有上限：默认最多扫 120 个会话、每会话返回 3 条片段、共 20 个分组，单条文本只扫前 200k 字符；结果被裁剪时 `truncated=true`，此时「另有 N 条命中未列出」会在每组下方标出。
 - 截图/目标窗口是机器级状态，不随会话切换而重置。
@@ -336,7 +346,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 
 ### 工具（对齐 OpenClaw agent 能力）
 
-在原有 25 个桌面/文件工具之上补齐 10 个通用工具（当时合计 35 个；**当前共 49 个**，见前文「工具清单」）：
+在原有 25 个桌面/文件工具之上补齐 10 个通用工具（当时合计 35 个；**当前共 53 个**，见前文「工具清单」）：
 
 | 工具 | 用途 |
 | --- | --- |
@@ -350,7 +360,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 | `process_list` | 列出进程（可按名称或窗口标题过滤） |
 | `view_image` | 读取本机图片并作为图像返回 |
 
-设置 → **工具权限** 可分别关闭 `exec_command`（allowShell）与 `launch_app`（allowLaunch），并设置单条命令超时。
+设置 → **工具权限** 可分别关闭 `exec_command`（allowShell）与 `launch_app`（allowLaunch），并设置单条命令超时。后续新增的执行类工具（`powershell` / `start_program`）同样受 `allowShell` / `allowLaunch` 控制。
 
 离线验证：`node scripts/tool-verify.mjs`（不启动 HTTP 服务，直接驱动 ToolExecutor）。
 
@@ -408,7 +418,7 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 - 实现：`src/server/repeat-guard.ts`（`RepeatGuard` / `toolCallKey` / `normalizeToolArgs`，常量 `REPEAT_LIMIT = 10`、`REPEAT_WINDOW = 30`）；`src/server/agent.ts` 主循环在 `tools.execute()` **之前**判定，判定点与占位补齐的顺序不可调换。
 - 回归：`npm run build && node scripts/repeat-guard-test.mjs`（68 项：单元 / 产物接线 / 真实循环 e2e —— 10 次不中断、第 11 次熔断、熔断后同一会话仍能续跑）。
 
-### 更近的改动（2026-11-19 / 11-20 / 11-21）
+### 更近的改动（2026-11-19 ~ 11-27）
 
 - **工具场景（八档）**：通用 / 程序开发 / 科研 / 对话 / 游戏操作 / PPT 处理 / 办公协同 / 网络安全维护。数据与纯函数在 `src/shared/scenes.ts`，每档含推荐工具链、操作要点、常见失效，并给对应工具描述追加【本场景】提示；场景块注入在「静态系统提示之后、历史之前」。入口三处：`set_scene` 工具、设置面板「工具场景」分区、输入框下方场景标签。
 - **办公协同（第 8 档）与两个协同工具**：`set_scene('office')` 切档后，请求里多一块「共享文档 / 待办看板」的写法要点（先写结论、责任人到人、日期用绝对日期、会议纪要四段式），并给 `office_doc` / `office_todo` 追加本场景提示。工具落地：`office_doc`（`create|append|read|list|delete`，五类模板 `meeting`/`weekly`/`mail`/`todo`/`general`，落 `<工作空间>/office/docs/*.md`，覆盖已有文档必须显式 `overwrite=true` 且旧内容留底到 `docs/.history`）与 `office_todo`（`add|update|move|remove|list|summary`，落 `office/todos.json`，200 条上限、逾期按当天日期标记）。回归：`node scripts/office-test.mjs`（86 项）。
@@ -424,3 +434,9 @@ node scripts/selftest.mjs --title GameAgent --prompt "原生链路自检"
 - **子会话读写权限继承**：子会话沿 `parentId` 祖先链自动合并父会话的可写/可读授权（解析时合并，不做文件复制，批准与撤销即时对子孙生效）；运行上下文列出「其中继承自父会话的…目录」，`/api/state` 用 `grantsInherited` / `readGrantsInherited` 单列继承部分，顶栏授权浮层分组显示。
 - **多会话并发**：执行器按会话创建（时间线 / 历史 / 记录与笔记 / 授权 / 场景 / 模型 / 熔断计数 / 后台任务全部隔离），目标窗口与改动备份仓库全局共享；`maxConcurrentRuns`（默认 3，1~16）控制并发，超限回 `409` 并列出正在运行的会话；同会话运行中 `start` 仍走「插入消息」。回归：`node scripts/session-multi-test.mjs`（60 项）。
 - **其他能力**（详见对应回归）：改动前自动备份与回滚（`changed_backup`）、读权限严格模式（`request_read_access`）、后台命令、全局技巧库、插件系统（含单插件开关与卸载）、历史对话检索、执行中插入对话、价格统计与输入两段拆分、Markdown 渲染重写与流式增量、白天主题、顶栏品牌图标与授权悬停浮层。
+- **Windows 专用执行工具（2026-11-27）**：`powershell` 与 `start_program`。前者把多行脚本写成 UTF-8 BOM 临时文件再用 `-File` 执行（免引号转义），并统一修掉 PowerShell 5.1 的三个老毛病：中文输出 GBK 乱码、原生命令失败码被吞成 1、`>` / `Out-File` 默认写出 UTF-16LE；后者逐项传参启动并返回 PID、`wait=true` 透传退出码。两者同样受「允许执行命令 / 允许启动程序」开关约束。
+- **`long_press`（2026-11-27）**：手机上的长按此前名不副实——「按坐标找节点」那条路一命中可点击节点就发 `ACTION_CLICK` 立即返回，`duration` 被整个丢掉。现在长按单独走 `/longpress`：可长按的节点发 `ACTION_LONG_CLICK`，否则退回多点路径手势按住；桌面端等价于按住左键。
+- **界面 8 语种（2026-11-26）**：简体中文 / 繁体中文 / 英 / 日 / 韩 / 德 / 法 / 西。字典 key = 中文原文，缺失回退中文，`{n}` 占位符按语言各自替换；切换即时生效。新增中文文案必须同批补齐 7 份字典（漏补不报错、只是那个语种静默显示中文），校验脚本查「缺失 / 多余 / 重复键 / 占位符集合」四项均为 0。
+- **安卓「初始化」并入设置 + 向导 10 步（2026-11-26）**：原生 `InitActivity` 已删除，无障碍 / 屏幕读取 / 应用权限 / 输入法 / 无线 ADB / 运行位置 / 诊断统一进设置面板第一个分区「初始化」，每行带实时状态徽标；向导在安卓端多出「无障碍服务」「无线 ADB」两步（各带「去开启」与「暂不启用」），桌面仍是 8 步。
+- **删除口径改为「删除前需用户确认」（2026-11-26）**：默认直接移入 `.trash` 不打扰，勾选后每次删除才弹卡片；字段名不变、老配置无需迁移。
+- **工具清单按平台裁剪（2026-11-25）**：同名工具在手机上换用手机语义的描述（例如「鼠标移动」没有悬停概念），`STATIC_SYSTEM_PROMPT` 一个字节未改以保住前缀缓存。

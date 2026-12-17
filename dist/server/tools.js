@@ -4,12 +4,13 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { TIP_MAX_CHARS } from '../shared/prompt.js';
-import { formatCharLimit, WorkNotesService, WorkRecordService } from './record.js';
+import { formatCharLimit, notesCapacityNotice, WorkNotesService, WorkRecordService } from './record.js';
 import { ensureDir, isInsideWorkspace, normalizePath, stamp } from './paths.js';
 import { ChangedBackupStore } from './backup.js';
 import { isDeliverableImage, sniffImageMime } from './llm.js';
 import { SCENES, enhanceToolDescription, getScene, isSceneId, sceneGuideBlock } from '../shared/scenes.js';
 import { DOC_KINDS, OfficeError, OfficeStore, TODO_STATUSES, formatTodoList, isDocKind, todoStatusLabel, todayText } from './office.js';
+import { decodeAdaptive, garbleScore } from './psdecode.js';
 function err(msg) {
     return { text: msg, isError: true };
 }
@@ -128,6 +129,62 @@ const PS_PRELUDE = [
     "$PSDefaultParameterValues['Set-Content:Encoding']='utf8'",
     "$PSDefaultParameterValues['Add-Content:Encoding']='utf8'",
 ].join('\r\n') + '\r\n';
+/**
+ * 通道 3 用：把控制台输出编码换回系统 OEM 码页（中文 Windows = 936/GBK）。
+ * 场景：脚本/子进程无视 65001 直接按 OEM 写字节，被 PowerShell 用 UTF-8 解出了 U+FFFD
+ * （原始字节已不可逆）→ 只能按 OEM 码页重跑一次，让 PowerShell 正确解这些字节。
+ * 其余（Out-File/Set-Content/Add-Content 的 utf8）与 PS_PRELUDE 保持一致。
+ */
+const PS_OEM_PRELUDE = [
+    "$ProgressPreference='SilentlyContinue'",
+    "$ErrorActionPreference='Continue'",
+    '$__caOemEnc=[Text.Encoding]::GetEncoding([int][Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)',
+    '[Console]::OutputEncoding=$__caOemEnc',
+    '$OutputEncoding=$__caOemEnc',
+    "$PSDefaultParameterValues['Out-File:Encoding']='utf8'",
+    "$PSDefaultParameterValues['Set-Content:Encoding']='utf8'",
+    "$PSDefaultParameterValues['Add-Content:Encoding']='utf8'",
+].join('\r\n') + '\r\n';
+/**
+ * 对一次 powershell 运行的 stdout/stderr 做乱码自适应解码：
+ * 通道 1 UTF-8（干净就原样返回）→ 通道 2 对同一份原始字节改按 UTF-16LE / GBK（含逐行混合）重解码。
+ * 失败/无 raw 时退回已解码文本（score 照算，交给调用方决定要不要走通道 3）。
+ */
+function decodePsRun(res) {
+    const out = res.rawStdout
+        ? decodeAdaptive(res.rawStdout)
+        : { text: res.stdout, channel: 'utf8', score: garbleScore(res.stdout) };
+    const err = res.rawStderr
+        ? decodeAdaptive(res.rawStderr)
+        : { text: res.stderr, channel: 'utf8', score: garbleScore(res.stderr) };
+    const chans = Array.from(new Set([out.channel, err.channel].filter((c) => c !== 'utf8')));
+    const channel = chans.length === 0 ? 'utf8' : chans.length === 1 ? chans[0] : 'mixed';
+    // forced 时 Proc 会往 stderr 末尾补一句说明（字符串、不在原始字节里），要补回
+    const stderr = res.rawStderr ? err.text + (res.extra || '') : err.text;
+    return { stdout: out.text, stderr, score: out.score + err.score, channel };
+}
+const PS_DECODE_CHANNEL_LABEL = {
+    gbk: 'GBK（cp936）',
+    utf16le: 'UTF-16LE',
+    mixed: '逐行混合解码（UTF-8 / GBK）',
+};
+/** 编码自适应注脚：没切换且干净时返回空串。 */
+function psDecodeNote(dec, rerun) {
+    if (rerun) {
+        return ('（编码自适应：原始输出按 UTF-8 / GBK 重解码仍疑似乱码，已改用系统 OEM 控制台编码重跑一次脚本并重新解码' +
+            (dec.score > 0 ? '（仍有残余乱码，请检查脚本里显式设置的编码）' : '') +
+            '）');
+    }
+    if (dec.score > 0) {
+        return '（编码自适应：检测到输出疑似乱码，已尝试 UTF-8 → UTF-16LE → GBK（含逐行混合）重解码仍未完全恢复，下面是原文）';
+    }
+    if (dec.channel !== 'utf8') {
+        return ('（编码自适应：检测到原始输出疑似乱码，已自动改用 ' +
+            (PS_DECODE_CHANNEL_LABEL[dec.channel] || dec.channel) +
+            ' 重新解码原始字节）');
+    }
+    return '';
+}
 /** 透传原生命令退出码；$LASTEXITCODE 为 $null（纯 cmdlet 脚本）时不改退出码。 */
 const PS_EXIT_TAIL = '\r\n$__caLast = $LASTEXITCODE\r\nif ($null -ne $__caLast) { exit $__caLast }\r\n';
 /**
@@ -189,6 +246,9 @@ class Proc {
         });
         const outDecoder = new StringDecoder('utf8');
         const errDecoder = new StringDecoder('utf8');
+        const captureRaw = !!opts.captureRaw;
+        const rawOut = [];
+        const rawErr = [];
         const limit = 512 * 1024;
         let outBytes = 0;
         let errBytes = 0;
@@ -218,6 +278,9 @@ class Proc {
                 stderr: this.errText + extra,
                 timedOut: this.timedOut,
                 forced: this.forced,
+                rawStdout: captureRaw ? Buffer.concat(rawOut) : undefined,
+                rawStderr: captureRaw ? Buffer.concat(rawErr) : undefined,
+                extra: extra || undefined,
             });
         };
         // 击杀后兜底结算：正常情况下 close 几十毫秒内就来并清掉这个定时器；
@@ -273,12 +336,16 @@ class Proc {
                 return;
             }
             outBytes += b.length;
+            if (captureRaw)
+                rawOut.push(Buffer.from(b));
             this.outText += outDecoder.write(b);
         });
         child.stderr?.on('data', (b) => {
             if (errBytes >= limit)
                 return;
             errBytes += b.length;
+            if (captureRaw)
+                rawErr.push(Buffer.from(b));
             this.errText += errDecoder.write(b);
         });
         child.on('error', (e) => finish(-1, '\n' + e.message));
@@ -643,8 +710,10 @@ export class ToolExecutor {
         lines.push('- 工作空间（唯一允许写入的目录）: ' + s.workspacePath);
         lines.push('- 工作记录文件: ' + this.record.recordPath + '（当前 ' + this.record.currentLength +
             ' 字符，上限 ' + formatCharLimit(this.record.limit) + '；超限会被拒绝，先压缩旧内容再整份写入）');
+        const notesUsedNow = notesLength ?? this.notes.currentLength;
+        const notesCapNotice = notesCapacityNotice(notesUsedNow, this.notes.limit);
         lines.push('- 工作笔记文件: ' + this.notes.notesPath + '（长期知识库，上限 ' + formatCharLimit(this.notes.limit) +
-            ' 字符，当前 ' + (notesLength ?? this.notes.currentLength) + ' 字符）');
+            ' 字符，当前 ' + notesUsedNow + ' 字符）' + (notesCapNotice ? ' ⚠ ' + notesCapNotice.text : ''));
         if (this.session.subSession) {
             lines.push('- 子会话边界：工作记录归你自己（' + this.record.recordPath +
                 '）；工作笔记与父会话共享且**只读**（' + this.notes.notesPath +
@@ -737,7 +806,7 @@ export class ToolExecutor {
         if (s.allowShell)
             lines.push('- 长命令不要死等：background=true 立即拿回任务 ID 继续做下一件事；或 wait_ms 限时等（到期自动转后台，不中断）。之后用 exec_output {job_id, wait_ms} 取增量输出，exec_kill 终止。');
         if (s.allowShell && process.platform === 'win32') {
-            lines.push('- Windows shell 已修的坑：stdout/stderr 按 UTF-8 解码（中文不再乱码）、原生命令退出码会透传（node 的 exit 7 就是 7）、`>` / `>>` 写出的是 UTF-8（**带 BOM**）。需要无 BOM 的文本文件时：在 powershell 工具里用 `Write-Utf8File -Path <文件> -Text <文本>`，或 [IO.File]::WriteAllText(路径, 文本, (New-Object Text.UTF8Encoding($false)))；多行/带引号/中文注释的脚本优先用 powershell 工具，不要用 exec_command 硬转义。');
+            lines.push('- Windows shell 已修的坑：stdout/stderr 按 UTF-8 解码（中文不再乱码）、原生命令退出码会透传（node 的 exit 7 就是 7）、`>` / `>>` 写出的是 UTF-8（**带 BOM**）。需要无 BOM 的文本文件时：在 powershell 工具里用 `Write-Utf8File -Path <文件> -Text <文本>`，或 [IO.File]::WriteAllText(路径, 文本, (New-Object Text.UTF8Encoding($false)))；多行/带引号/中文注释的脚本优先用 powershell 工具，不要用 exec_command 硬转义。powershell 工具若检测到输出乱码（U+FFFD / 编码错位）会自动换方案：先对同一份原始字节改按 UTF-16LE / GBK 重解码，仍乱码再按系统 OEM 控制台编码重跑一次，结果末会写明用了哪个方案。');
         }
         lines.push(s.allowDelete
             ? '- 删除前需用户确认（已勾选）：删除文件/目录只能用 delete_path，每次删除都会弹卡片请用户确认（批准前不会动）。exec_command 里出现删除类写法（Remove-Item / del / rm / Clear-Content / fs.rm 等）会被直接拒绝。'
@@ -1683,8 +1752,10 @@ export class ToolExecutor {
             return err('content 为空。请提供完整的 Markdown 笔记（整份替换）。');
         try {
             this.notes.replace(content);
-            return ok('工作笔记已整份更新（' + this.notes.currentLength + '/' + formatCharLimit(this.notes.limit) +
-                ' 字符），旧内容已被完全替换。', '工作笔记已更新');
+            const len = this.notes.currentLength;
+            const notice = notesCapacityNotice(len, this.notes.limit);
+            return ok('工作笔记已整份更新（' + len + '/' + formatCharLimit(this.notes.limit) +
+                ' 字符），旧内容已被完全替换。' + (notice ? '\n⚠ ' + notice.text : ''), '工作笔记已更新');
         }
         catch (e) {
             return err(e instanceof Error ? e.message : String(e));
@@ -1700,8 +1771,9 @@ export class ToolExecutor {
         try {
             this.notes.append(content);
             const len = this.notes.currentLength;
+            const notice = notesCapacityNotice(len, this.notes.limit);
             return ok('已追加到工作笔记（当前 ' + len + '/' + formatCharLimit(this.notes.limit) + ' 字符' +
-                (this.notes.limit > 0 ? '，剩余 ' + (this.notes.limit - len) : '，未设上限') + '）。', '工作笔记已追加');
+                (this.notes.limit > 0 ? '，剩余 ' + (this.notes.limit - len) : '，未设上限') + '）。' + (notice ? '\n⚠ ' + notice.text : ''), '工作笔记已追加');
         }
         catch (e) {
             return err(e instanceof Error ? e.message : String(e));
@@ -1773,7 +1845,9 @@ export class ToolExecutor {
     }
     readNotes() {
         const md = this.notes.read();
-        return ok('当前工作笔记（' + md.length + '/' + formatCharLimit(this.notes.limit) + ' 字符）：\n' + md, '读取工作笔记');
+        const notice = notesCapacityNotice(md.length, this.notes.limit);
+        return ok('当前工作笔记（' + md.length + '/' + formatCharLimit(this.notes.limit) + ' 字符）：' +
+            (notice ? '\n⚠ ' + notice.text : '') + '\n' + md, '读取工作笔记');
     }
     // ------------------------------------------------------------ OpenClaw 对齐工具
     /** 在工作空间（或指定目录）执行一条命令。默认 PowerShell，其他平台用 /bin/sh。 */
@@ -2559,12 +2633,35 @@ export class ToolExecutor {
         fs.mkdirSync(dir, { recursive: true });
         const file = path.join(dir, 'ps-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) + '.ps1');
         // BOM 不能省：PS 5.1 会把无 BOM 的 UTF-8 按 ANSI 解码，中文变乱码、多字节序列还可能吃掉引号并静默跑偏
-        fs.writeFileSync(file, '\uFEFF' + PS_PRELUDE + PS_HELPER_FUNCS + script + PS_EXIT_TAIL, 'utf8');
+        const writeScript = (prelude) => {
+            fs.writeFileSync(file, '\uFEFF' + prelude + PS_HELPER_FUNCS + script + PS_EXIT_TAIL, 'utf8');
+        };
+        const runFile = () => runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file, ...scriptArgs], { cwd, timeoutMs: timeout, signal, captureRaw: true });
         try {
-            const res = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file, ...scriptArgs], { cwd, timeoutMs: timeout, signal });
-            const out = this.foregroundResult(res, cwd);
+            writeScript(PS_PRELUDE);
+            const res = await runFile();
+            // 通道 1（UTF-8）+ 通道 2（同一份原始字节改按 UTF-16LE / GBK 重解码）都在 decodePsRun 里完成
+            let picked = {
+                res,
+                dec: decodePsRun(res),
+                rerun: false,
+            };
+            // 通道 3：仍疑似乱码说明 PowerShell 自己用 UTF-8 解原生输出时就把字节换成了 U+FFFD（不可逆），
+            // 只能按系统 OEM 控制台编码重跑一次（只改 prelude 的控制台编码，脚本原样）
+            if (picked.dec.score > 0 && !picked.res.timedOut && !signal.aborted) {
+                writeScript(PS_OEM_PRELUDE);
+                const res2 = await runFile();
+                const dec2 = decodePsRun(res2);
+                if (dec2.score < picked.dec.score)
+                    picked = { res: res2, dec: dec2, rerun: true };
+            }
+            const out = this.foregroundResult({ ...picked.res, stdout: picked.dec.stdout, stderr: picked.dec.stderr }, cwd);
+            const note = psDecodeNote(picked.dec, picked.rerun);
             return {
-                text: out.text + '\n脚本: ' + file + '\n（脚本里可直接调 Write-Utf8File -Path <文件> -Text <文本> 写无 BOM 的 UTF-8）',
+                text: out.text +
+                    (note ? '\n' + note : '') +
+                    '\n脚本: ' + file +
+                    '\n（脚本里可直接调 Write-Utf8File -Path <文件> -Text <文本> 写无 BOM 的 UTF-8）',
                 isError: out.isError,
             };
         }
@@ -2844,7 +2941,8 @@ export class ToolExecutor {
         const lines = [];
         lines.push('工作空间: ' + this.settings.workspacePath);
         lines.push('工作记录: ' + this.record.recordPath + '（' + this.record.currentLength + '/' + formatCharLimit(this.record.limit) + ' 字符）');
-        lines.push('工作笔记: ' + this.notes.notesPath + '（' + this.notes.currentLength + '/' + formatCharLimit(this.notes.limit) + ' 字符）');
+        const envNotesNotice = notesCapacityNotice(this.notes.currentLength, this.notes.limit);
+        lines.push('工作笔记: ' + this.notes.notesPath + '（' + this.notes.currentLength + '/' + formatCharLimit(this.notes.limit) + ' 字符）' + (envNotesNotice ? ' ⚠ ' + envNotesNotice.text : ''));
         lines.push('存档提示路径: ' + (this.settings.gameSavePath || '(未设置)'));
         lines.push('运行平台: ' + process.platform + ' · 原生桥接: ' + (this.native.available ? '可用' : '不可用'));
         lines.push('目标窗口: ' + (this.targetInfo
@@ -3128,7 +3226,7 @@ export function buildToolCatalog(platform = process.platform) {
             wait: B('true 则等它结束并返回退出码（默认 false，启动后立即返回 PID）'),
             timeout_ms: I('超时毫秒（默认：不等待时 60 秒，wait=true 时 5 分钟）'),
         }, ['target']),
-        tool('powershell', 'Windows 专用：执行一段多行 PowerShell 脚本。脚本原样写到临时 .ps1（UTF-8 带 BOM）用 -File 执行，不需要像 exec_command 那样处理引号转义；已内置 UTF-8 输出、原生命令退出码透传，并提供 Write-Utf8File（无 BOM UTF-8 写文件）helper。受“允许执行命令”开关控制。', {
+        tool('powershell', 'Windows 专用：执行一段多行 PowerShell 脚本。脚本原样写到临时 .ps1（UTF-8 带 BOM）用 -File 执行，不需要像 exec_command 那样处理引号转义；已内置 UTF-8 输出、原生命令退出码透传，并提供 Write-Utf8File（无 BOM UTF-8 写文件）helper。输出若被检测为乱码（编码错位），工具会自动改用 UTF-16LE / GBK 重解码原始字节，必要时按系统 OEM 控制台编码重跑一次，并在结果末注明所用方案。受“允许执行命令”开关控制。', {
             script: S('PowerShell 脚本正文，可多行；可用参数变量 $args'),
             args: { type: 'array', description: '传给脚本的参数（逐项，脚本里用 $args[0] 取）；也可传单个字符串', items: { type: 'string' } },
             cwd: S('工作目录（默认工作空间）'),

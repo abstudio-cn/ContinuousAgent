@@ -13,7 +13,7 @@ function nextId() {
 }
 /** 流式增量事件的合并窗口（毫秒）：窗口内的多个 token 合并成一次 item_update。 */
 const STREAM_PATCH_INTERVAL_MS = 60;
-/** 上下文压缩触发阈值默认值（历史消息数达到该条数才裁剪），与 settings.ts 的默认值保持一致。 */
+/** 上下文丢失触发阈值默认值（历史消息数达到该条数才裁剪），与 settings.ts 的默认值保持一致。 */
 const DEFAULT_HISTORY_TRIGGER = 45;
 /** 服务端时间线：浏览器刷新/重连后可完整重放。 */
 export class Timeline {
